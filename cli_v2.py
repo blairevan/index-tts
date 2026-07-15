@@ -179,10 +179,15 @@ def split_all_timestamps(timestamps):
     return new_timestamps
 
 
-def parse_text_actions(text):
+def parse_text_actions(text, markup_version=None):
     import re
-    # Match pause pattern: [pause:X.X]
-    pattern = r"\[pause:(\d+(?:\.\d+)?)\]"
+    is_new = (markup_version == "26071300") or (not markup_version and "\x01" in text)
+    if is_new:
+        # 新格式: \x01[pause:X.X\x01]
+        pattern = r"\x01\[pause:(\d+(?:\.\d+)?)\x01\]"
+    else:
+        # 旧格式: [pause:X.X]
+        pattern = r"\[pause:(\d+(?:\.\d+)?)\]"
     parts = re.split(pattern, text)
     
     actions = []
@@ -195,29 +200,47 @@ def parse_text_actions(text):
     return actions
 
 
-def clean_text_for_synthesis(text):
+def clean_text_for_synthesis(text, markup_version=None):
     import re
-    # Convert [replace:原文|替换词] -> 替换词
-    text = re.sub(r'\[replace:([^|\]]+)\|([^\]]+)\]', lambda m: f" {m.group(2)} ", text)
-    # Convert [汉字|拼音] -> 拼音
-    text = re.sub(r'\[([^|\]]+)\|([^\]]+)\]', lambda m: f" {m.group(2)} ", text)
-    # Convert [connect:文字] -> 文字
-    text = re.sub(r'\[connect:(.*?)\]', r'\1', text)
+    is_new = (markup_version == "26071300") or (not markup_version and "\x01" in text)
+    if is_new:
+        # Convert \x01[replace:原文\x01|替换词\x01] -> 替换词
+        text = re.sub(r'\x01\[replace:([^\x01]+)\x01\|([^\x01]+)\x01\]', lambda m: f" {m.group(2)} ", text)
+        # Convert \x01[汉字\x01|拼音\x01] -> 拼音
+        text = re.sub(r'\x01\[([^\x01]+)\x01\|([^\x01]+)\x01\]', lambda m: f" {m.group(2)} ", text)
+        # Convert \x01[connect:文字\x01] -> 文字
+        text = re.sub(r'\x01\[connect:([^\x01\]]+)\x01\]', r'\1', text)
+    else:
+        # Convert [replace:原文|替换词] -> 替换词
+        text = re.sub(r'\[replace:([^|\]]+)\|([^\]]+)\]', lambda m: f" {m.group(2)} ", text)
+        # Convert [汉字|拼音] -> 拼音
+        text = re.sub(r'\[([^|\]]+)\|([^\]]+)\]', lambda m: f" {m.group(2)} ", text)
+        # Convert [connect:文字] -> 文字
+        text = re.sub(r'\[connect:(.*?)\]', r'\1', text)
     return text
 
 
-def clean_text_for_subtitles(text):
+def clean_text_for_subtitles(text, markup_version=None):
     import re
-    # Convert [replace:原文|替换词] -> 原文
-    text = re.sub(r'\[replace:([^|\]]+)\|([^\]]+)\]', r'\1', text)
-    # Convert [汉字|拼音] -> 汉字
-    text = re.sub(r'\[([^|\]]+)\|([^\]]+)\]', r'\1', text)
-    # Convert [connect:文字] -> 文字
-    text = re.sub(r'\[connect:(.*?)\]', r'\1', text)
+    is_new = (markup_version == "26071300") or (not markup_version and "\x01" in text)
+    if is_new:
+        # Convert \x01[replace:原文\x01|替换词\x01] -> 原文
+        text = re.sub(r'\x01\[replace:([^\x01]+)\x01\|[^\x01]+\x01\]', r'\1', text)
+        # Convert \x01[汉字\x01|拼音\x01] -> 汉字
+        text = re.sub(r'\x01\[([^\x01]+)\x01\|[^\x01]+\x01\]', r'\1', text)
+        # Convert \x01[connect:文字\x01] -> 文字
+        text = re.sub(r'\x01\[connect:([^\x01\]]+)\x01\]', r'\1', text)
+    else:
+        # Convert [replace:原文|替换词] -> 原文
+        text = re.sub(r'\[replace:([^|\]]+)\|([^\]]+)\]', r'\1', text)
+        # Convert [汉字|拼音] -> 汉字
+        text = re.sub(r'\[([^|\]]+)\|([^\]]+)\]', r'\1', text)
+        # Convert [connect:文字] -> 文字
+        text = re.sub(r'\[connect:(.*?)\]', r'\1', text)
     return text
 
 
-def concatenate_audio_actions(actions, tts, voice, emo, alpha, emo_text, max_tokens, speed, output_path, need_timestamps, max_char_len):
+def concatenate_audio_actions(actions, tts, voice, emo, alpha, emo_text, max_tokens, speed, output_path, need_timestamps, max_char_len, markup_version=None):
     import torch
     import torchaudio
     import tempfile
@@ -232,8 +255,8 @@ def concatenate_audio_actions(actions, tts, voice, emo, alpha, emo_text, max_tok
         for idx, action in enumerate(actions):
             action_type, val = action
             if action_type == 'text':
-                synth_text = clean_text_for_synthesis(val)
-                sub_text = clean_text_for_subtitles(val)
+                synth_text = clean_text_for_synthesis(val, markup_version=markup_version)
+                sub_text = clean_text_for_subtitles(val, markup_version=markup_version)
                 
                 temp_segment_path = os.path.join(temp_dir, f"seg_{idx}.wav")
                 
@@ -337,6 +360,7 @@ def main():
     parser.add_argument("--json_subtitle", type=str, default=None, help="Output path for JSON subtitle file (Optional)")
     parser.add_argument("--max_tokens", type=int, default=120, help="Max tokens per segment (lower values like 20-30 force shorter subtitle segments)")
     parser.add_argument("--max_char_len", type=int, default=80, help="Max character length per subtitle line (lower values like 40 force split on long lines)")
+    parser.add_argument("--markup_version", type=str, default=None, help="Markup format version")
 
     # Model configuration
     parser.add_argument("--model_dir", type=str, default="checkpoints", help="Directory containing model weights")
@@ -365,7 +389,7 @@ def main():
         need_timestamps = bool(args.srt or args.json_subtitle)
 
         # Parse text actions for pauses and pronunciation markup
-        actions = parse_text_actions(args.text)
+        actions = parse_text_actions(args.text, markup_version=args.markup_version)
         print(f">> Parsed actions: {actions}")
 
         # Execute inference and audio concatenation
@@ -380,7 +404,8 @@ def main():
             speed=args.speed,
             output_path=args.output,
             need_timestamps=need_timestamps,
-            max_char_len=args.max_char_len
+            max_char_len=args.max_char_len,
+            markup_version=args.markup_version
         )
 
         print(f"\n>> Success! Audio saved to: {args.output}")
