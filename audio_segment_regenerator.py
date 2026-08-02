@@ -1,0 +1,811 @@
+"""Regenerate subtitle-aligned audio ranges and rebuild subtitle timelines."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
+
+
+BOUNDARY_TOLERANCE_SECONDS = 0.010
+FADE_DURATION_SECONDS = 0.010
+CLI_TIMESTAMP_PATTERN = re.compile(
+    r"^(?P<hours>\d{2}):(?P<minutes>[0-5]\d):(?P<seconds>[0-5]\d)\."
+    r"(?P<milliseconds>\d{3})$"
+)
+SRT_TIMESTAMP_PATTERN = re.compile(
+    r"^(?P<start>\d{2}:\d{2}:\d{2}[,.]\d{3})\s+-->\s+"
+    r"(?P<end>\d{2}:\d{2}:\d{2}[,.]\d{3})$"
+)
+
+
+@dataclass(frozen=True)
+class SubtitleItem:
+    """Represent one normalized subtitle interval."""
+
+    start: float
+    end: float
+    text: str
+
+
+@dataclass(frozen=True)
+class ReplacementRequest:
+    """Represent one subtitle-aligned audio replacement request."""
+
+    start: float
+    end: float
+    text: str
+    speech_speed: float
+
+
+@dataclass(frozen=True)
+class RegenerationOptions:
+    """Collect paths and settings for one regeneration operation."""
+
+    source_audio: str
+    source_subtitle: str
+    output_audio: str
+    output_srt: str | None
+    output_json: str | None
+    debug_segments_dir: str | None = None
+
+
+@dataclass(frozen=True)
+class RegenerationResult:
+    """Describe the outputs produced by a regeneration operation."""
+
+    output_audio: str
+    output_srt: str | None
+    output_json: str | None
+    total_seconds: float
+    subtitle_count: int
+
+
+SegmentGenerator = Callable[[ReplacementRequest, str], None]
+SubtitleCleaner = Callable[[str], str]
+
+
+def resolve_debug_segments_dir(
+    output_audio: str, configured_dir: str | None
+) -> str:
+    """Resolve the default per-output debug directory or an explicit override."""
+    if configured_dir is not None:
+        return configured_dir
+    output_path = Path(output_audio)
+    return str(output_path.with_name(f"{output_path.stem}_debug_segments"))
+
+
+def parse_cli_timestamp(value: str) -> float:
+    """Parse a strict ``HH:MM:SS.mmm`` timestamp into seconds."""
+    match = CLI_TIMESTAMP_PATTERN.fullmatch(value)
+    if match is None:
+        raise ValueError(
+            f"Invalid timestamp {value!r}; expected HH:MM:SS.mmm."
+        )
+    hours = int(match.group("hours"))
+    minutes = int(match.group("minutes"))
+    seconds = int(match.group("seconds"))
+    milliseconds = int(match.group("milliseconds"))
+    return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
+
+
+def parse_replacements(value: str) -> list[ReplacementRequest]:
+    """Parse the CLI JSON array into typed replacement requests."""
+    try:
+        raw_items = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid --regenerate_segments JSON: {exc.msg}.") from exc
+
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("--regenerate_segments must be a non-empty JSON array.")
+
+    requests: list[ReplacementRequest] = []
+    for index, raw_item in enumerate(raw_items, 1):
+        if not isinstance(raw_item, list) or len(raw_item) != 4:
+            raise ValueError(
+                f"Replacement #{index} must contain exactly four values: "
+                "start, end, text, and speechSpeed."
+            )
+        start_value, end_value, text_value, speech_speed_value = raw_item
+        if not isinstance(start_value, str) or not isinstance(end_value, str):
+            raise ValueError(
+                f"Replacement #{index} start and end values must be strings."
+            )
+        if not isinstance(text_value, str) or not text_value.strip():
+            raise ValueError(f"Replacement #{index} text must not be blank.")
+        if (
+            isinstance(speech_speed_value, bool)
+            or not isinstance(speech_speed_value, (int, float))
+            or not math.isfinite(float(speech_speed_value))
+            or float(speech_speed_value) <= 0
+        ):
+            raise ValueError(
+                f"Replacement #{index} speechSpeed must be a positive finite number."
+            )
+        start = parse_cli_timestamp(start_value)
+        end = parse_cli_timestamp(end_value)
+        if start >= end:
+            raise ValueError(
+                f"Replacement #{index} start must be earlier than its end."
+            )
+        requests.append(
+            ReplacementRequest(start, end, text_value, float(speech_speed_value))
+        )
+    return requests
+
+
+def load_subtitles(path: str) -> list[SubtitleItem]:
+    """Load an SRT or current JSON subtitle file into normalized items."""
+    subtitle_path = Path(path)
+    suffix = subtitle_path.suffix.lower()
+    if suffix == ".srt":
+        subtitles = _load_srt_subtitles(subtitle_path)
+    elif suffix == ".json":
+        subtitles = _load_json_subtitles(subtitle_path)
+    else:
+        raise ValueError(
+            f"Unsupported subtitle format {suffix or '<none>'}; expected .srt or .json."
+        )
+    _validate_subtitle_sequence(subtitles)
+    return subtitles
+
+
+def _load_srt_subtitles(path: Path) -> list[SubtitleItem]:
+    """Parse SRT blocks from a UTF-8 file."""
+    content = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    blocks = re.split(r"\n\s*\n", content.strip()) if content.strip() else []
+    subtitles: list[SubtitleItem] = []
+    for block_index, block in enumerate(blocks, 1):
+        lines = block.splitlines()
+        if len(lines) < 2:
+            raise ValueError(f"Invalid SRT block #{block_index}: missing time or text.")
+        time_line_index = 1 if lines[0].strip().isdigit() else 0
+        if len(lines) <= time_line_index + 1:
+            raise ValueError(f"Invalid SRT block #{block_index}: missing subtitle text.")
+        match = SRT_TIMESTAMP_PATTERN.fullmatch(lines[time_line_index].strip())
+        if match is None:
+            raise ValueError(f"Invalid SRT time line in block #{block_index}.")
+        text = "\n".join(lines[time_line_index + 1 :]).strip()
+        if not text:
+            raise ValueError(f"Invalid SRT block #{block_index}: subtitle text is blank.")
+        subtitles.append(
+            SubtitleItem(
+                start=_parse_srt_timestamp(match.group("start")),
+                end=_parse_srt_timestamp(match.group("end")),
+                text=text,
+            )
+        )
+    if not subtitles:
+        raise ValueError("The source subtitle file contains no subtitle items.")
+    return subtitles
+
+
+def _parse_srt_timestamp(value: str) -> float:
+    """Parse an SRT timestamp using comma or dot milliseconds."""
+    return parse_cli_timestamp(value.replace(",", "."))
+
+
+def _load_json_subtitles(path: Path) -> list[SubtitleItem]:
+    """Parse the current JSON subtitle structure from a UTF-8 file."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON subtitle file: {exc.msg}.") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("JSON subtitle root must be an object.")
+    sentences = payload.get("sentences")
+    if not isinstance(sentences, list) or not sentences:
+        raise ValueError("JSON subtitle must contain a non-empty sentences array.")
+
+    subtitles: list[SubtitleItem] = []
+    for index, sentence in enumerate(sentences, 1):
+        if not isinstance(sentence, dict):
+            raise ValueError(f"JSON subtitle sentence #{index} must be an object.")
+        start = sentence.get("start")
+        end = sentence.get("end")
+        text = sentence.get("text")
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, (int, float))
+            or isinstance(end, bool)
+            or not isinstance(end, (int, float))
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            raise ValueError(
+                f"JSON subtitle sentence #{index} requires numeric start/end "
+                "and non-empty text."
+            )
+        subtitles.append(SubtitleItem(float(start), float(end), text))
+    return subtitles
+
+
+def _validate_subtitle_sequence(subtitles: Sequence[SubtitleItem]) -> None:
+    """Require a non-empty, ordered, non-overlapping subtitle timeline."""
+    if not subtitles:
+        raise ValueError("The source subtitle file contains no subtitle items.")
+    previous_end = -math.inf
+    for index, item in enumerate(subtitles, 1):
+        if not math.isfinite(item.start) or not math.isfinite(item.end):
+            raise ValueError(f"Subtitle #{index} contains a non-finite time.")
+        if item.start < 0 or item.start >= item.end:
+            raise ValueError(f"Subtitle #{index} has an invalid time interval.")
+        if item.start < previous_end:
+            raise ValueError(f"Subtitle #{index} overlaps the previous subtitle.")
+        previous_end = item.end
+
+
+def validate_regeneration_inputs(
+    subtitles: Sequence[SubtitleItem],
+    requests: Sequence[ReplacementRequest],
+    source_duration: float,
+) -> None:
+    """Validate range order, audio bounds, and complete subtitle coverage."""
+    _validate_subtitle_sequence(subtitles)
+    if not requests:
+        raise ValueError("At least one replacement request is required.")
+    if not math.isfinite(source_duration) or source_duration <= 0:
+        raise ValueError("The source audio duration must be positive.")
+    if subtitles[-1].end > source_duration + BOUNDARY_TOLERANCE_SECONDS:
+        raise ValueError("The source subtitle timeline exceeds the source audio duration.")
+
+    previous_start = -math.inf
+    previous_end = -math.inf
+    for index, request in enumerate(requests, 1):
+        if request.start < previous_start:
+            raise ValueError(
+                f"Replacement #{index} is not in ascending start-time order."
+            )
+        if request.start < previous_end:
+            raise ValueError(
+                f"Replacement #{index} overlaps replacement #{index - 1}."
+            )
+        if request.start < 0 or request.start >= request.end:
+            raise ValueError(f"Replacement #{index} has an invalid time interval.")
+        if request.end > source_duration + BOUNDARY_TOLERANCE_SECONDS:
+            raise ValueError(
+                f"Replacement #{index} ends after the source audio duration."
+            )
+        covered = _find_covered_subtitles(subtitles, request)
+        if not covered:
+            raise ValueError(
+                f"Replacement #{index} does not cover any source subtitle."
+            )
+        if (
+            abs(covered[0].start - request.start) > BOUNDARY_TOLERANCE_SECONDS
+            or abs(covered[-1].end - request.end) > BOUNDARY_TOLERANCE_SECONDS
+        ):
+            raise ValueError(
+                f"Replacement #{index} must align with complete subtitle boundaries; "
+                f"matched subtitles span {covered[0].start:.3f}s to "
+                f"{covered[-1].end:.3f}s."
+            )
+        previous_start = request.start
+        previous_end = request.end
+
+
+def _find_covered_subtitles(
+    subtitles: Sequence[SubtitleItem], request: ReplacementRequest
+) -> list[SubtitleItem]:
+    """Return subtitle items with a real intersection with one request."""
+    return [
+        item
+        for item in subtitles
+        if item.end > request.start + BOUNDARY_TOLERANCE_SECONDS
+        and item.start < request.end - BOUNDARY_TOLERANCE_SECONDS
+    ]
+
+
+def rebuild_subtitle_timeline(
+    subtitles: Sequence[SubtitleItem],
+    requests: Sequence[ReplacementRequest],
+    generated_durations: Sequence[float],
+    display_texts: Sequence[str],
+) -> list[SubtitleItem]:
+    """Replace covered subtitle items and shift later items by duration deltas."""
+    request_count = len(requests)
+    if len(generated_durations) != request_count:
+        raise ValueError("Each replacement must have exactly one duration result.")
+    if len(display_texts) != request_count:
+        raise ValueError("Each replacement must have exactly one display text result.")
+
+    rebuilt: list[SubtitleItem] = []
+    subtitle_index = 0
+    cumulative_offset = 0.0
+    for request, duration, display_text in zip(
+        requests, generated_durations, display_texts
+    ):
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Generated replacement durations must be positive.")
+        while (
+            subtitle_index < len(subtitles)
+            and subtitles[subtitle_index].end
+            <= request.start + BOUNDARY_TOLERANCE_SECONDS
+        ):
+            item = subtitles[subtitle_index]
+            rebuilt.append(_shift_subtitle(item, cumulative_offset))
+            subtitle_index += 1
+
+        while (
+            subtitle_index < len(subtitles)
+            and subtitles[subtitle_index].start
+            < request.end - BOUNDARY_TOLERANCE_SECONDS
+        ):
+            subtitle_index += 1
+
+        replacement_start = request.start + cumulative_offset
+        rebuilt.append(
+            SubtitleItem(
+                start=round(replacement_start, 3),
+                end=round(replacement_start + duration, 3),
+                text=display_text,
+            )
+        )
+        cumulative_offset += duration - (request.end - request.start)
+
+    while subtitle_index < len(subtitles):
+        rebuilt.append(_shift_subtitle(subtitles[subtitle_index], cumulative_offset))
+        subtitle_index += 1
+    return rebuilt
+
+
+def _shift_subtitle(item: SubtitleItem, offset: float) -> SubtitleItem:
+    """Return a subtitle item shifted by a cumulative timeline offset."""
+    return SubtitleItem(
+        start=round(item.start + offset, 3),
+        end=round(item.end + offset, 3),
+        text=item.text,
+    )
+
+
+def resolve_cli_mode(
+    text: str | None,
+    source_audio: str | None,
+    source_subtitle: str | None,
+    regenerate_segments: str | None,
+    output_srt: str | None,
+    output_json: str | None,
+) -> str:
+    """Resolve and validate full synthesis versus regeneration CLI mode."""
+    regeneration_values = (source_audio, source_subtitle, regenerate_segments)
+    has_regeneration_value = any(value is not None for value in regeneration_values)
+    if text is not None and has_regeneration_value:
+        raise ValueError("--text and regeneration inputs cannot be used together.")
+    if has_regeneration_value:
+        if not all(value is not None for value in regeneration_values):
+            raise ValueError(
+                "--source_audio, --source_subtitle, and --regenerate_segments "
+                "must be provided together."
+            )
+        if output_srt is None and output_json is None:
+            raise ValueError(
+                "Regeneration mode requires at least one subtitle output: "
+                "--srt or --json_subtitle."
+            )
+        return "regeneration"
+    if text is None or not text.strip():
+        raise ValueError(
+            "Provide --text for synthesis mode or all regeneration inputs."
+        )
+    return "synthesis"
+
+
+def regenerate_audio_segments(
+    options: RegenerationOptions,
+    requests: Sequence[ReplacementRequest],
+    segment_generator: SegmentGenerator,
+    subtitle_cleaner: SubtitleCleaner,
+) -> RegenerationResult:
+    """Generate replacement clips, splice audio, rebuild subtitles, and publish."""
+    validate_regeneration_paths(options)
+    subtitles = load_subtitles(options.source_subtitle)
+
+    import torch
+    import torchaudio
+
+    source_waveform, source_sample_rate = torchaudio.load(options.source_audio)
+    if source_waveform.ndim != 2 or source_waveform.shape[-1] == 0:
+        raise ValueError("The source audio contains no waveform samples.")
+    source_duration = source_waveform.shape[-1] / source_sample_rate
+    validate_regeneration_inputs(subtitles, requests, source_duration)
+
+    generated_waveforms: list[torch.Tensor] = []
+    generated_durations: list[float] = []
+    display_texts: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="indextts-regenerate-") as temp_dir:
+        for index, request in enumerate(requests, 1):
+            segment_path = os.path.join(temp_dir, f"replacement_{index}.wav")
+            segment_generator(request, segment_path)
+            _save_debug_segment(options, index, request, segment_path)
+            generated_waveform, generated_sample_rate = torchaudio.load(segment_path)
+            normalized = _normalize_generated_waveform(
+                generated_waveform,
+                generated_sample_rate,
+                source_sample_rate,
+                source_waveform.shape[0],
+            )
+            normalized = _apply_replacement_fade(normalized, source_sample_rate)
+            generated_waveforms.append(normalized)
+            generated_durations.append(normalized.shape[-1] / source_sample_rate)
+            cleaned_text = subtitle_cleaner(request.text).strip()
+            if not cleaned_text:
+                raise ValueError(f"Replacement #{index} has empty display text.")
+            display_texts.append(cleaned_text)
+
+        pieces: list[torch.Tensor] = []
+        piece_metadata: list[dict[str, object]] = []
+        source_cursor = 0
+        for request_index, (request, generated_waveform) in enumerate(
+            zip(requests, generated_waveforms)
+        ):
+            start_sample = round(request.start * source_sample_rate)
+            end_sample = round(request.end * source_sample_rate)
+            retained = source_waveform[:, source_cursor:start_sample]
+            retained_piece = _apply_retained_boundary_fade(
+                retained,
+                source_sample_rate,
+                fade_in=request_index > 0,
+                fade_out=True,
+            )
+            if retained_piece.shape[-1] > 0:
+                pieces.append(retained_piece)
+                piece_metadata.append(
+                    {
+                        "kind": "source",
+                        "sourceStart": source_cursor / source_sample_rate,
+                        "sourceEnd": start_sample / source_sample_rate,
+                    }
+                )
+            pieces.append(generated_waveform)
+            piece_metadata.append(
+                {
+                    "kind": "replacement",
+                    "replacementIndex": request_index + 1,
+                    "sourceStart": request.start,
+                    "sourceEnd": request.end,
+                    "text": request.text,
+                    "speechSpeed": request.speech_speed,
+                }
+            )
+            source_cursor = end_sample
+        trailing_piece = _apply_retained_boundary_fade(
+            source_waveform[:, source_cursor:],
+            source_sample_rate,
+            fade_in=True,
+            fade_out=False,
+        )
+        if trailing_piece.shape[-1] > 0:
+            pieces.append(trailing_piece)
+            piece_metadata.append(
+                {
+                    "kind": "source",
+                    "sourceStart": source_cursor / source_sample_rate,
+                    "sourceEnd": source_waveform.shape[-1] / source_sample_rate,
+                }
+            )
+        _save_debug_splice_pieces(
+            options, pieces, piece_metadata, source_sample_rate
+        )
+        final_waveform = torch.cat(pieces, dim=-1)
+
+        rebuilt_subtitles = rebuild_subtitle_timeline(
+            subtitles=subtitles,
+            requests=requests,
+            generated_durations=generated_durations,
+            display_texts=display_texts,
+        )
+        temp_outputs = _write_temporary_outputs(
+            temp_dir,
+            options,
+            final_waveform,
+            source_sample_rate,
+            rebuilt_subtitles,
+        )
+        info = torchaudio.info(temp_outputs[options.output_audio])
+        if info.sample_rate <= 0 or info.num_frames <= 0:
+            raise ValueError("The generated MP3 could not be validated.")
+        total_seconds = info.num_frames / info.sample_rate
+        if rebuilt_subtitles[-1].end > total_seconds + BOUNDARY_TOLERANCE_SECONDS:
+            raise ValueError(
+                "The rebuilt subtitle timeline exceeds the generated MP3 duration."
+            )
+        if options.output_json is not None:
+            _write_json_subtitle(
+                temp_outputs[options.output_json],
+                options.output_audio,
+                info.sample_rate,
+                total_seconds,
+                rebuilt_subtitles,
+            )
+        _publish_outputs(temp_outputs)
+
+    return RegenerationResult(
+        output_audio=options.output_audio,
+        output_srt=options.output_srt,
+        output_json=options.output_json,
+        total_seconds=total_seconds,
+        subtitle_count=len(rebuilt_subtitles),
+    )
+
+
+def _save_debug_segment(
+    options: RegenerationOptions,
+    index: int,
+    request: ReplacementRequest,
+    segment_path: str,
+) -> None:
+    """Copy one generated replacement WAV to the optional debug directory."""
+    if options.debug_segments_dir is None:
+        return
+    debug_dir = Path(options.debug_segments_dir)
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    debug_path = debug_dir / f"replacement_{index:03d}.wav"
+    metadata_path = debug_dir / f"replacement_{index:03d}.json"
+    if debug_path.exists() or metadata_path.exists():
+        raise ValueError(f"Debug segment path already exists: {debug_path}")
+    shutil.copy2(segment_path, debug_path)
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "index": index,
+                "start": request.start,
+                "end": request.end,
+                "text": request.text,
+                "speechSpeed": request.speech_speed,
+                "audio_file": debug_path.name,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _save_debug_splice_pieces(
+    options: RegenerationOptions,
+    pieces: Sequence[torch.Tensor],
+    piece_metadata: Sequence[dict[str, object]],
+    sample_rate: int,
+) -> None:
+    """Save every normalized piece that will be concatenated into the final track."""
+    if options.debug_segments_dir is None:
+        return
+    import torchaudio
+
+    if len(pieces) != len(piece_metadata):
+        raise ValueError("Debug splice pieces and metadata must have equal lengths.")
+    debug_dir = Path(options.debug_segments_dir)
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = debug_dir / "splice_manifest.json"
+    if manifest_path.exists():
+        raise ValueError(f"Debug splice manifest already exists: {manifest_path}")
+    manifest: list[dict[str, object]] = []
+    for index, (piece, metadata) in enumerate(
+        zip(pieces, piece_metadata), 1
+    ):
+        kind = str(metadata["kind"])
+        audio_name = f"piece_{index:03d}_{kind}.wav"
+        audio_path = debug_dir / audio_name
+        if audio_path.exists():
+            raise ValueError(f"Debug splice path already exists: {audio_path}")
+        torchaudio.save(str(audio_path), piece, sample_rate)
+        item = dict(metadata)
+        item.update(
+            {
+                "pieceIndex": index,
+                "audioFile": audio_name,
+                "sampleRate": sample_rate,
+                "duration": piece.shape[-1] / sample_rate,
+            }
+        )
+        manifest.append(item)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def validate_regeneration_paths(options: RegenerationOptions) -> None:
+    """Validate input formats, path collisions, and output availability."""
+    source_audio = Path(options.source_audio)
+    source_subtitle = Path(options.source_subtitle)
+    if not source_audio.is_file():
+        raise ValueError(f"Source audio does not exist: {options.source_audio}")
+    if not source_subtitle.is_file():
+        raise ValueError(f"Source subtitle does not exist: {options.source_subtitle}")
+    if source_audio.suffix.lower() != ".mp3":
+        raise ValueError("--source_audio must be an MP3 file.")
+    if source_subtitle.suffix.lower() not in {".srt", ".json"}:
+        raise ValueError("--source_subtitle must be an SRT or JSON file.")
+    if Path(options.output_audio).suffix.lower() != ".mp3":
+        raise ValueError("--output must use the .mp3 extension in regeneration mode.")
+
+    output_paths = [options.output_audio]
+    if options.output_srt is not None:
+        if Path(options.output_srt).suffix.lower() != ".srt":
+            raise ValueError("--srt must use the .srt extension.")
+        output_paths.append(options.output_srt)
+    if options.output_json is not None:
+        if Path(options.output_json).suffix.lower() != ".json":
+            raise ValueError("--json_subtitle must use the .json extension.")
+        output_paths.append(options.output_json)
+    if len(output_paths) == 1:
+        raise ValueError("At least one subtitle output path is required.")
+
+    resolved_inputs = {source_audio.resolve(), source_subtitle.resolve()}
+    resolved_outputs = [Path(path).resolve() for path in output_paths]
+    if len(set(resolved_outputs)) != len(resolved_outputs):
+        raise ValueError("Audio and subtitle output paths must be different.")
+    for path, resolved_path in zip(output_paths, resolved_outputs):
+        if resolved_path in resolved_inputs:
+            raise ValueError(f"Output path must not match an input path: {path}")
+        if Path(path).exists():
+            raise ValueError(f"Output path already exists: {path}")
+
+
+def _normalize_generated_waveform(
+    waveform: torch.Tensor,
+    sample_rate: int,
+    target_sample_rate: int,
+    target_channels: int,
+) -> torch.Tensor:
+    """Resample a generated waveform and align it to source channel count."""
+    import torch
+    import torchaudio
+
+    if not isinstance(waveform, torch.Tensor) or waveform.ndim != 2:
+        raise ValueError("A generated segment must be a two-dimensional waveform.")
+    if waveform.shape[-1] == 0 or sample_rate <= 0:
+        raise ValueError("A generated segment contains no audio samples.")
+    normalized = waveform
+    if sample_rate != target_sample_rate:
+        normalized = torchaudio.functional.resample(
+            normalized, sample_rate, target_sample_rate
+        )
+    channels = normalized.shape[0]
+    if channels == target_channels:
+        return normalized
+    mono = normalized.mean(dim=0, keepdim=True)
+    if target_channels == 1:
+        return mono
+    return mono.repeat(target_channels, 1)
+
+
+def _apply_replacement_fade(
+    waveform: torch.Tensor, sample_rate: int
+) -> torch.Tensor:
+    """Apply equal-length linear fades without changing clip duration."""
+    import torch
+
+    if not isinstance(waveform, torch.Tensor):
+        raise ValueError("Replacement fade requires a waveform tensor.")
+    fade_samples = min(
+        round(FADE_DURATION_SECONDS * sample_rate), waveform.shape[-1] // 2
+    )
+    if fade_samples <= 0:
+        return waveform
+    faded = waveform.clone()
+    fade_in = torch.linspace(
+        0.0, 1.0, fade_samples, dtype=faded.dtype, device=faded.device
+    )
+    faded[:, :fade_samples] *= fade_in
+    faded[:, -fade_samples:] *= torch.flip(fade_in, dims=(0,))
+    return faded
+
+
+def _apply_retained_boundary_fade(
+    waveform: torch.Tensor,
+    sample_rate: int,
+    fade_in: bool,
+    fade_out: bool,
+) -> torch.Tensor:
+    """Fade retained audio at splice boundaries without changing its duration."""
+    import torch
+
+    fade_samples = min(
+        round(FADE_DURATION_SECONDS * sample_rate), waveform.shape[-1] // 2
+    )
+    if fade_samples <= 0 or (not fade_in and not fade_out):
+        return waveform
+    faded = waveform.clone()
+    ramp = torch.linspace(
+        0.0, 1.0, fade_samples, dtype=faded.dtype, device=faded.device
+    )
+    if fade_in:
+        faded[:, :fade_samples] *= ramp
+    if fade_out:
+        faded[:, -fade_samples:] *= torch.flip(ramp, dims=(0,))
+    return faded
+
+
+def _write_temporary_outputs(
+    temp_dir: str,
+    options: RegenerationOptions,
+    waveform: torch.Tensor,
+    sample_rate: int,
+    subtitles: Sequence[SubtitleItem],
+) -> dict[str, str]:
+    """Write all requested artifacts into a temporary directory."""
+    import torch
+    import torchaudio
+
+    if not isinstance(waveform, torch.Tensor):
+        raise ValueError("Audio output requires a waveform tensor.")
+    temp_outputs: dict[str, str] = {}
+    temp_audio = os.path.join(temp_dir, "repaired.mp3")
+    torchaudio.save(temp_audio, waveform, sample_rate)
+    temp_outputs[options.output_audio] = temp_audio
+    if options.output_srt is not None:
+        temp_srt = os.path.join(temp_dir, "repaired.srt")
+        Path(temp_srt).write_text(_generate_srt(subtitles), encoding="utf-8")
+        temp_outputs[options.output_srt] = temp_srt
+    if options.output_json is not None:
+        temp_outputs[options.output_json] = os.path.join(temp_dir, "repaired.json")
+    return temp_outputs
+
+
+def _write_json_subtitle(
+    path: str,
+    output_audio: str,
+    sample_rate: int,
+    total_seconds: float,
+    subtitles: Sequence[SubtitleItem],
+) -> None:
+    """Write the current JSON subtitle structure for rebuilt subtitles."""
+    payload = {
+        "audio_file": os.path.basename(output_audio),
+        "sample_rate": sample_rate,
+        "total_seconds": round(total_seconds, 2),
+        "sentences": [
+            {"start": item.start, "end": item.end, "text": item.text}
+            for item in subtitles
+        ],
+    }
+    Path(path).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _generate_srt(subtitles: Sequence[SubtitleItem]) -> str:
+    """Serialize normalized subtitle items to SRT content."""
+    blocks = []
+    for index, item in enumerate(subtitles, 1):
+        blocks.append(
+            f"{index}\n{_format_srt_time(item.start)} --> "
+            f"{_format_srt_time(item.end)}\n{item.text}"
+        )
+    return "\n\n".join(blocks) + "\n"
+
+
+def _format_srt_time(seconds: float) -> str:
+    """Format non-negative seconds as an SRT timestamp."""
+    total_milliseconds = round(seconds * 1000)
+    hours, remainder = divmod(total_milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{milliseconds:03d}"
+
+
+def _publish_outputs(temp_outputs: dict[str, str]) -> None:
+    """Publish complete temporary artifacts and roll back new files on failure."""
+    published: list[Path] = []
+    try:
+        for output_path, temp_path in temp_outputs.items():
+            destination = Path(output_path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(temp_path, destination)
+            published.append(destination)
+    except Exception:
+        for destination in published:
+            destination.unlink(missing_ok=True)
+        raise

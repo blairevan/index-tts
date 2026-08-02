@@ -359,7 +359,7 @@ class IndexTTS2:
               emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_segment=120, stream_return=False, more_segment_before=0,
-              return_timestamps=False, **generation_kwargs):
+              return_timestamps=False, presegmented_texts=None, **generation_kwargs):
         if stream_return:
             return self.infer_generator(
                 spk_audio_prompt, text, output_path,
@@ -367,7 +367,9 @@ class IndexTTS2:
                 emo_vector,
                 use_emo_text, emo_text, use_random, interval_silence,
                 verbose, max_text_tokens_per_segment, stream_return, more_segment_before,
-                return_timestamps=return_timestamps, **generation_kwargs
+                return_timestamps=return_timestamps,
+                presegmented_texts=presegmented_texts,
+                **generation_kwargs
             )
         else:
             try:
@@ -377,7 +379,9 @@ class IndexTTS2:
                     emo_vector,
                     use_emo_text, emo_text, use_random, interval_silence,
                     verbose, max_text_tokens_per_segment, stream_return, more_segment_before,
-                    return_timestamps=return_timestamps, **generation_kwargs
+                    return_timestamps=return_timestamps,
+                    presegmented_texts=presegmented_texts,
+                    **generation_kwargs
                 ))[0]
                 if return_timestamps:
                     return res, getattr(self, "last_timestamps", [])
@@ -390,7 +394,7 @@ class IndexTTS2:
               emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_segment=120, stream_return=False, quick_streaming_tokens=0,
-              return_timestamps=False, **generation_kwargs):
+              return_timestamps=False, presegmented_texts=None, **generation_kwargs):
         print(">> starting inference...")
         self._set_gr_progress(0, "starting inference...")
         if verbose:
@@ -507,8 +511,36 @@ class IndexTTS2:
             emo_cond_emb = self.cache_emo_cond
 
         self._set_gr_progress(0.1, "text processing...")
-        text_tokens_list = self.tokenizer.tokenize(text)
-        segments = self.tokenizer.split_segments(text_tokens_list, max_text_tokens_per_segment, quick_streaming_tokens = quick_streaming_tokens)
+        if presegmented_texts is None:
+            text_tokens_list = self.tokenizer.tokenize(text)
+            segments = self.tokenizer.split_segments(
+                text_tokens_list,
+                max_text_tokens_per_segment,
+                quick_streaming_tokens=quick_streaming_tokens,
+            )
+        else:
+            # Preserve caller-provided subtitle boundaries without merging or splitting.
+            if not isinstance(presegmented_texts, (list, tuple)) or not presegmented_texts:
+                raise ValueError("presegmented_texts must be a non-empty sequence.")
+            segments = []
+            text_tokens_list = []
+            for segment_index, segment_text in enumerate(presegmented_texts, 1):
+                if not isinstance(segment_text, str) or not segment_text.strip():
+                    raise ValueError(
+                        f"presegmented_texts #{segment_index} must be non-empty."
+                    )
+                segment_tokens = self.tokenizer.tokenize(segment_text)
+                if len(segment_tokens) > max_text_tokens_per_segment:
+                    raise ValueError(
+                        f"presegmented_texts #{segment_index} exceeds "
+                        f"max_text_tokens_per_segment={max_text_tokens_per_segment}."
+                    )
+                if not segment_tokens:
+                    raise ValueError(
+                        f"presegmented_texts #{segment_index} produced no tokens."
+                    )
+                segments.append(segment_tokens)
+                text_tokens_list.extend(segment_tokens)
         segments_count = len(segments)
 
         text_token_ids = self.tokenizer.convert_tokens_to_ids(text_tokens_list)

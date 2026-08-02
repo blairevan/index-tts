@@ -328,6 +328,113 @@ tts.infer(voice, text, 'gen.wav')
 
 详细信息见 [README_INDEXTTS_1_5](archive/README_INDEXTTS_1_5.md)，或访问 <a href="https://github.com/index-tts/index-tts/tree/v1.5.0">index-tts:v1.5.0</a>。
 
+## CLI 局部重新生成音频片段
+
+当现有 MP3 中只有少量语句需要返工时，可以输入原 MP3、原字幕和多个“开始时间、结束时间、新讲稿、片段语速”，仅重新生成指定片段。新片段采用模型实际生成时长，不强制匹配原区间；后续音频与字幕会根据累计时长差自动前移或后移。
+
+### 修订记录
+
+| 日期 | 修订内容 |
+|---|---|
+| 2026-08-02 | 预拆字幕改为一次 IndexTTS 推理中的强制 segments：整篇共享情绪上下文和模型拼接逻辑，字幕与真实 segment 时间戳一一对应。 |
+| 2026-08-02 | 正常合成改为字幕语义单元生成前拆分，以真实生成时间构建字幕；禁止任何生成后字符比例拆分。 |
+| 2026-08-02 | 强化精确字幕约束：任何模式都禁止按 `max_char_len` 或字符比例二次拆分时间；局部替换字幕覆盖该片段完整实际时长。 |
+| 2026-08-02 | 修复默认调试输出在拼接清单写入阶段的变量错误，确保局部重合成任务可正常发布最终音频。 |
+| 2026-08-02 | 修正语速策略：IndexTTS 也按片段分别使用 `speechSpeed`，允许同一任务混用语速；默认开启片段 WAV 调试输出。 |
+| 2026-07-27 | 首次增加多区间局部重合成、音频拼接和字幕时间轴重建。 |
+
+### 调用示例
+
+```bash
+uv run python cli_v2.py \
+  --source_audio /data/index-tts/original.mp3 \
+  --source_subtitle /data/index-tts/original.srt \
+  --regenerate_segments '[["00:00:04.509","00:00:06.655","第一，具有相同的度；",1.0],["00:00:19.537","00:00:21.899","结果还是 n 度关系，",1.0]]' \
+  --voice examples/sample_prompt.wav \
+  --output /data/index-tts/repaired.mp3 \
+  --srt /data/index-tts/repaired.srt \
+  --json_subtitle /data/index-tts/repaired.json \
+  --fp16
+```
+
+参数说明：
+
+- `--source_audio`：只读的原 MP3。
+- `--source_subtitle`：只读的原 SRT，或 `cli_v2.py` 当前生成的 JSON subtitle。
+- `--regenerate_segments`：非空 JSON 数组；每项必须是 `HH:MM:SS.mmm` 开始时间、结束时间、非空新讲稿和大于零的有限数值 `speechSpeed`。
+- `--output`：新 MP3，局部重新生成模式下必须使用 `.mp3` 扩展名。
+- `--srt`、`--json_subtitle`：至少指定一个，可同时输出。
+- `--debug_segments_dir`：调试目录，默认自动使用与输出音频同目录的 `<输出文件名>_debug_segments/`；保存每个 TTS 替换片段和最终拼接前所有 source/replacement piece 的 WAV 与 JSON 元数据。显式传参可覆盖默认目录。
+- `--speed`：仅用于原有整段合成模式；局部重合成从每个片段读取 `speechSpeed`。
+- `--voice`、`--emo`、`--alpha`、`--emo_text`、`--max_tokens` 和 `--markup_version`：沿用现有含义，仅作用于新片段。
+- `--max_char_len`：只控制生成前字幕语义单元的最大显示长度；所有单元在一次 IndexTTS 任务中作为强制 segments 生成，字幕使用模型返回的真实 segment 时间戳，不参与生成后时间拆分。
+
+输入限制：
+
+- 替换区间必须按开始时间升序排列、互不重叠且位于原音频范围内。
+- IndexTTS 局部重合成按片段分别使用 `speechSpeed`，允许同一任务中的片段使用不同语速。
+- 每个区间必须完整覆盖一条或多条原字幕，区间边界与字幕边界允许最多 `10ms` 误差。
+- 不支持只截取一条字幕中的半句话；遇到这种输入会在推理前报错。
+- 输入和输出路径不能相同，输出文件已存在时拒绝覆盖。
+- 原 MP3 会先完整解码，再与新片段一起重新编码为 MP3；未修改区域也会经历一次有损重编码。
+- 每个接缝两侧使用约 `10ms` 淡入淡出降低硬切爆音，但音色、情绪、底噪或语调差异仍可能使接缝可感知。
+
+### 服务器自动测试
+
+本功能需要在安装了项目完整依赖的服务器环境验证。以下前两组测试不初始化 IndexTTS2 模型；完整烟测需要 GPU：
+
+```bash
+uv run python -m unittest tests.test_cli_v2_subtitles -v
+uv run python -m unittest tests.test_audio_segment_regenerator.ParserTests tests.test_audio_segment_regenerator.TimelineTests tests.test_audio_segment_regenerator.CliModeTests tests.test_audio_segment_regenerator.PathValidationTests -v
+uv run python -m unittest tests.test_audio_segment_regenerator.AudioRegenerationTests -v
+uv run python -m py_compile cli_v2.py indextts/infer_v2.py audio_segment_regenerator.py tests/test_cli_v2_subtitles.py tests/test_audio_segment_regenerator.py
+```
+
+预期结果：测试全部显示 `OK`，`py_compile` 无输出且退出码为 `0`。
+
+### 服务器 GPU 手工烟测
+
+先确认输出目标不存在，并记录输入文件哈希：
+
+```bash
+sha256sum /data/index-tts/original.mp3 /data/index-tts/original.srt
+```
+
+然后执行上面的“调用示例”。执行完成后再次运行相同的 `sha256sum`，确认两项输入哈希未变化。
+
+检查输出音频元数据：
+
+```bash
+uv run python -c 'import torchaudio; i=torchaudio.info("/data/index-tts/repaired.mp3"); print({"sample_rate": i.sample_rate, "num_frames": i.num_frames, "seconds": i.num_frames / i.sample_rate})'
+```
+
+手工验收清单：
+
+1. 新 MP3 可以从头到尾播放，指定的两句话已替换。
+2. 未指定区间的内容完整保留，没有重复、缺失或顺序错乱。
+3. 每个替换片段的前后接缝没有明显爆音，并记录底噪、情绪或语调是否有可感知差异。
+4. 第一处替换之后的字幕已按第一处时长差移动。
+5. 第二处替换之后的字幕已按两处累计时长差移动。
+6. SRT 与 JSON 的字幕文本及起止时间一致。
+7. JSON 的 `audio_file`、`sample_rate`、`total_seconds` 与新 MP3 一致。
+8. 最后一条字幕结束时间不超过新 MP3 总时长。
+
+失败用例检查：
+
+- 传入重叠区间，应在首次 TTS 推理前报错，并显示冲突的替换项序号。
+- 传入不同的片段 `speechSpeed`，应分别生成对应片段，并在拼接后正确重建字幕时间轴。
+
+调试尾音或拼接问题时，可增加：
+
+```bash
+--debug_segments_dir /data/index-tts/debug_segments
+```
+
+目录中 `replacement_XXX.wav` 是原始 TTS 片段；`piece_XXX_source.wav` 和 `piece_XXX_replacement.wav` 是实际传入最终拼接的全部片段；`splice_manifest.json` 记录拼接顺序、原始区间、片段类型和实际时长。如果 replacement WAV 已经出现末字重复，问题来自 TTS 生成；如果 replacement 正常但某个 piece 或最终 MP3 异常，再检查淡化、切点或 MP3 编码。
+- 传入只覆盖半条字幕的区间，应显示匹配到的原字幕起止时间。
+- 将输出路径设置成输入路径，应拒绝执行且输入哈希不变。
+- 预先创建任一输出文件，应拒绝覆盖且不产生其他正式输出。
+
 ## 演示
 
 ### IndexTTS2: [[论文]](https://arxiv.org/abs/2506.21619); [[演示]](https://index-tts.github.io/index-tts2.github.io/); [[ModelScope]](https://modelscope.cn/studios/IndexTeam/IndexTTS-2-Demo); [[HuggingFace]](https://huggingface.co/spaces/IndexTeam/IndexTTS-2-Demo)
@@ -396,4 +503,3 @@ IndexTTS:
   url={https://arxiv.org/abs/2502.05512}
 }
 ```
-
