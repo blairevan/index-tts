@@ -1,6 +1,7 @@
 """Tests for normal synthesis subtitle timestamps."""
 
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -93,12 +94,20 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             def infer(self, **kwargs):
                 """Return timestamps for forced segments in one generated WAV."""
                 inference_calls.append(kwargs)
-                forced_segments = kwargs.get("presegmented_texts")
+                forced_segments = kwargs.get("presegmented_segments")
                 if forced_segments:
                     generated_frames[kwargs["output_path"]] = 22050 * 3.2
                     return None, [
-                        {"start": 0.0, "end": 1.0, "text": forced_segments[0]},
-                        {"start": 1.2, "end": 3.2, "text": forced_segments[1]},
+                        {
+                            "start": 0.0,
+                            "end": 1.0,
+                            "text": forced_segments[0].synthesis_text,
+                        },
+                        {
+                            "start": 1.2,
+                            "end": 3.2,
+                            "text": forced_segments[1].synthesis_text,
+                        },
                     ]
                 generated_frames[kwargs["output_path"]] = 22050
                 return None
@@ -128,7 +137,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         with patch.dict(
             sys.modules,
             {"torch": torch_stub, "torchaudio": torchaudio_stub},
-        ):
+        ), patch.object(cli_v2, "change_audio_speed", return_value=None):
             timestamps = cli_v2.concatenate_audio_actions(
                 actions=[("text", "第一句。第二句。")],
                 tts=FakeTTS(),
@@ -146,8 +155,12 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         self.assertEqual(1, len(inference_calls))
         self.assertEqual(
             ["第一句。", "第二句。"],
-            inference_calls[0]["presegmented_texts"],
+            [
+                segment.synthesis_text
+                for segment in inference_calls[0]["presegmented_segments"]
+            ],
         )
+        self.assertIsNone(inference_calls[0]["connect_selector"])
         self.assertEqual(
             [
                 {"start": 0.0, "end": 1.0, "text": "第一句。"},
@@ -155,6 +168,132 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             ],
             timestamps,
         )
+
+    def test_passes_connect_constraints_and_selector_to_model(self) -> None:
+        """Create a selector only for text that contains connect markup."""
+        inference_calls = []
+
+        class FakeWaveform:
+            """Provide a fixed one-second waveform shape."""
+
+            shape = (1, 22050)
+
+        class FakeTTS:
+            """Record structured segments without running acoustic inference."""
+
+            def infer(self, **kwargs):
+                """Register a fake WAV and one model timestamp."""
+                inference_calls.append(kwargs)
+                generated_frames[kwargs["output_path"]] = 22050
+                return None, [{"start": 0.0, "end": 1.0, "text": "课程门户首页副屏组件，"}]
+
+        generated_frames = {}
+        torch_stub = types.ModuleType("torch")
+        torch_stub.cat = lambda waveforms, dim: waveforms[0]
+        torchaudio_stub = types.ModuleType("torchaudio")
+        torchaudio_stub.load = lambda path: (FakeWaveform(), 22050)
+        torchaudio_stub.save = lambda *_args, **_kwargs: None
+
+        with patch.dict(
+            sys.modules,
+            {"torch": torch_stub, "torchaudio": torchaudio_stub},
+        ), patch.object(cli_v2, "change_audio_speed", return_value=None):
+            cli_v2.concatenate_audio_actions(
+                actions=[("text", "\x01[connect:课程门户首页\x01]副屏组件，")],
+                tts=FakeTTS(),
+                voice="voice.wav",
+                emo=None,
+                alpha=1.0,
+                emo_text=False,
+                max_tokens=120,
+                speed=0.8,
+                output_path="output.wav",
+                need_timestamps=True,
+                markup_version="26071300",
+                boundary_silence=0.0,
+                connect_debug_dir="/tmp/output_connect_debug",
+            )
+
+        segment = inference_calls[0]["presegmented_segments"][0]
+        self.assertEqual("课程门户首页", segment.connect_spans[0].text)
+        self.assertEqual(3, inference_calls[0]["connect_selector"].options.candidate_count)
+        self.assertIsNone(
+            inference_calls[0]["connect_selector"].options.max_gap_ms
+        )
+        self.assertEqual(0.8, inference_calls[0]["connect_speech_speed"])
+        self.assertEqual(
+            "/tmp/output_connect_debug/action_001",
+            inference_calls[0]["connect_debug_dir"],
+        )
+
+    def test_resolves_default_connect_debug_directory(self) -> None:
+        """Derive a persistent sibling directory from the official output."""
+        self.assertEqual(
+            "/tmp/output_connect_debug",
+            cli_v2.resolve_connect_debug_dir("/tmp/output.mp3", None),
+        )
+
+    def test_rejects_connect_debug_output_collision(self) -> None:
+        """Protect official outputs from debug directory publication."""
+        with self.assertRaisesRegex(ValueError, "collides"):
+            cli_v2.validate_connect_debug_path(
+                "/tmp/output.mp3",
+                ["/tmp/output.mp3"],
+            )
+
+    def test_rejects_connect_debug_file(self) -> None:
+        """Require a directory when an explicit debug path already exists."""
+        with tempfile.NamedTemporaryFile() as existing_file:
+            with self.assertRaisesRegex(ValueError, "not a directory"):
+                cli_v2.validate_connect_debug_path(
+                    existing_file.name,
+                    [],
+                )
+
+    def test_connect_defaults_to_conservative_processing(self) -> None:
+        """Construct conservative processing for marked text by default."""
+        selector = cli_v2.build_connect_selector(
+            has_connect=True,
+            connect_candidates=3,
+            connect_max_gap_ms=None,
+            connect_aligner_model="fa-zh",
+            connect_aligner_device="cpu",
+            connect_processing="conservative",
+            connect_max_shorten_ms=120.0,
+        )
+
+        self.assertIsNotNone(selector)
+        self.assertTrue(selector.processing_options.enabled)
+        self.assertEqual(120.0, selector.processing_options.maximum_shorten_ms)
+
+    def test_connect_processing_off_preserves_candidate_only_path(self) -> None:
+        """Disable waveform editing while retaining candidate selection."""
+        selector = cli_v2.build_connect_selector(
+            has_connect=True,
+            connect_candidates=3,
+            connect_max_gap_ms=None,
+            connect_aligner_model="fa-zh",
+            connect_aligner_device="cpu",
+            connect_processing="off",
+            connect_max_shorten_ms=120.0,
+        )
+
+        self.assertIsNotNone(selector)
+        self.assertIsNone(selector.processing_options)
+
+    def test_no_connect_does_not_construct_runtime_selector(self) -> None:
+        """Keep ordinary synthesis independent from alignment and processing."""
+        selector = cli_v2.build_connect_selector(
+            has_connect=False,
+            connect_candidates=3,
+            connect_max_gap_ms=None,
+            connect_aligner_model="fa-zh",
+            connect_aligner_device="cpu",
+            connect_processing="conservative",
+            connect_max_shorten_ms=120.0,
+        )
+
+        self.assertIsNone(selector)
 
 
 if __name__ == "__main__":

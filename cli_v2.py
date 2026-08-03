@@ -1,7 +1,7 @@
 import os
 import argparse
+import math
 import sys
-from dataclasses import dataclass
 
 from audio_segment_regenerator import (
     RegenerationOptions,
@@ -13,6 +13,13 @@ from audio_segment_regenerator import (
     validate_regeneration_paths,
 )
 from audio_padding import pad_waveform_boundaries
+from connect_candidate_pipeline import ConnectCandidateSelector
+from connect_candidate_selector import (
+    ConnectSelectionOptions,
+    FunASRAligner,
+)
+from connect_markup import ForcedSegment, split_forced_segments
+from connect_waveform_processor import ConservativeProcessingOptions
 
 # 1. 导入 IndexTTS2 (这会触发原脚本中的缓存路径设置)
 from indextts.infer_v2 import IndexTTS2
@@ -118,109 +125,21 @@ def clean_text_for_subtitles(text, markup_version=None):
     return text
 
 
-@dataclass(frozen=True)
-class SynthesisTextUnit:
-    """Represent one subtitle-aligned text unit generated independently."""
-
-    raw_text: str
-    synthesis_text: str
-    subtitle_text: str
-
-
-def _tokenize_splittable_text(
-    text: str, markup_version: str | None = None
-) -> list[str]:
-    """Tokenize text while keeping pronunciation markup and English words atomic."""
-    import re
-
-    is_new = (markup_version == "26071300") or (
-        not markup_version and "\x01" in text
-    )
-    markup_pattern = (
-        re.compile(r"\x01\[.*?\x01\]", re.DOTALL)
-        if is_new
-        else re.compile(
-            r"\[(?:replace:[^\]]+|connect:[^\]]+|[^\]]+\|[^\]]+)\]"
-        )
-    )
-    plain_pattern = re.compile(
-        r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*|\r\n|\n|.",
-        re.DOTALL,
-    )
-    tokens = []
-    cursor = 0
-    for match in markup_pattern.finditer(text):
-        tokens.extend(plain_pattern.findall(text[cursor:match.start()]))
-        tokens.append(match.group(0))
-        cursor = match.end()
-    tokens.extend(plain_pattern.findall(text[cursor:]))
-    return tokens
-
-
 def split_text_for_synthesis(
     text: str,
     max_char_len: int,
     markup_version: str | None = None,
-) -> list[SynthesisTextUnit]:
+) -> list[ForcedSegment]:
     """Split text before synthesis into independently timed subtitle units."""
-    if max_char_len <= 0:
-        raise ValueError("--max_char_len must be positive.")
-    tokens = _tokenize_splittable_text(text, markup_version=markup_version)
-    boundary_tokens = {
-        ",", "，", "。", ".", "：", "；", ";",
-        "!", "?", "！", "？", "\n", "\r\n",
-    }
-    clauses = []
-    current_clause = []
-    for token in tokens:
-        current_clause.append(token)
-        if token in boundary_tokens:
-            clauses.append(current_clause)
-            current_clause = []
-    if current_clause:
-        clauses.append(current_clause)
-
-    raw_units = []
-    for clause in clauses:
-        current_tokens = []
-        current_length = 0
-        for token in clause:
-            display_token = clean_text_for_subtitles(
-                token, markup_version=markup_version
-            )
-            token_length = len(display_token.strip())
-            if current_tokens and current_length + token_length > max_char_len:
-                raw_units.append("".join(current_tokens).strip())
-                current_tokens = []
-                current_length = 0
-            current_tokens.append(token)
-            current_length += token_length
-        if current_tokens:
-            raw_units.append("".join(current_tokens).strip())
-
-    units = []
-    for raw_text in raw_units:
-        synthesis_text = clean_text_for_synthesis(
-            raw_text, markup_version=markup_version
-        ).strip()
-        subtitle_text = clean_text_for_subtitles(
-            raw_text, markup_version=markup_version
-        ).strip()
-        if synthesis_text and subtitle_text:
-            units.append(
-                SynthesisTextUnit(
-                    raw_text=raw_text,
-                    synthesis_text=synthesis_text,
-                    subtitle_text=subtitle_text,
-                )
-            )
-    if not units:
-        raise ValueError("Text contains no synthesizable subtitle units.")
-    return units
+    return split_forced_segments(
+        text,
+        max_char_len=max_char_len,
+        markup_version=markup_version,
+    )
 
 
 def build_presegmented_subtitles(
-    text_units: list[SynthesisTextUnit],
+    text_units: list[ForcedSegment],
     model_timestamps,
     current_time: float,
     generated_duration: float,
@@ -261,6 +180,79 @@ def build_presegmented_subtitles(
     return subtitles
 
 
+def resolve_connect_debug_dir(
+    output_path: str,
+    explicit_path: str | None,
+) -> str:
+    """Resolve the persistent connect candidate debug directory."""
+    if explicit_path is not None:
+        return explicit_path
+    output = os.path.abspath(output_path)
+    stem, _extension = os.path.splitext(output)
+    return f"{stem}_connect_debug"
+
+
+def validate_connect_debug_path(
+    debug_dir: str,
+    protected_paths: list[str | None],
+) -> None:
+    """Reject connect debug paths that collide with inputs or outputs."""
+    resolved_debug = os.path.realpath(debug_dir)
+    for protected_path in protected_paths:
+        if (
+            protected_path is not None
+            and resolved_debug == os.path.realpath(protected_path)
+        ):
+            raise ValueError(
+                f"Connect debug directory collides with a protected path: {debug_dir}"
+            )
+    if os.path.exists(debug_dir) and not os.path.isdir(debug_dir):
+        raise ValueError(
+            f"Connect debug path exists and is not a directory: {debug_dir}"
+        )
+
+
+def build_connect_selector(
+    has_connect: bool,
+    connect_candidates: int,
+    connect_max_gap_ms: float | None,
+    connect_aligner_model: str,
+    connect_aligner_device: str,
+    connect_processing: str,
+    connect_max_shorten_ms: float,
+) -> ConnectCandidateSelector | None:
+    """Construct connect runtime components only for marked text."""
+    if connect_processing not in {"conservative", "off"}:
+        raise ValueError(
+            "connect processing must be either conservative or off."
+        )
+    if (
+        not math.isfinite(connect_max_shorten_ms)
+        or connect_max_shorten_ms <= 0
+    ):
+        raise ValueError("connect maximum shortening must be positive and finite.")
+    if not has_connect:
+        return None
+    processing_options = (
+        ConservativeProcessingOptions(
+            maximum_shorten_ms=connect_max_shorten_ms,
+        )
+        if connect_processing == "conservative"
+        else None
+    )
+    return ConnectCandidateSelector(
+        aligner=FunASRAligner(
+            model=connect_aligner_model,
+            device=connect_aligner_device,
+        ),
+        options=ConnectSelectionOptions(
+            candidate_count=connect_candidates,
+            max_gap_ms=connect_max_gap_ms,
+        ),
+        processing_options=processing_options,
+    )
+
+
 def concatenate_audio_actions(
     actions,
     tts,
@@ -275,6 +267,13 @@ def concatenate_audio_actions(
     max_char_len=80,
     markup_version=None,
     boundary_silence=0.3,
+    connect_candidates=3,
+    connect_max_gap_ms=None,
+    connect_aligner_model="fa-zh",
+    connect_aligner_device="cpu",
+    connect_debug_dir=None,
+    connect_processing="conservative",
+    connect_max_shorten_ms=120.0,
 ):
     import torch
     import torchaudio
@@ -299,6 +298,25 @@ def concatenate_audio_actions(
                 synth_text = clean_text_for_synthesis(
                     val, markup_version=markup_version
                 )
+                has_connect = any(unit.connect_spans for unit in text_units)
+                selector = build_connect_selector(
+                    has_connect=has_connect,
+                    connect_candidates=connect_candidates,
+                    connect_max_gap_ms=connect_max_gap_ms,
+                    connect_aligner_model=connect_aligner_model,
+                    connect_aligner_device=connect_aligner_device,
+                    connect_processing=connect_processing,
+                    connect_max_shorten_ms=connect_max_shorten_ms,
+                )
+                action_debug_dir = (
+                    os.path.join(
+                        connect_debug_dir
+                        or resolve_connect_debug_dir(output_path, None),
+                        f"action_{idx + 1:03d}",
+                    )
+                    if has_connect
+                    else None
+                )
                 inference_result = tts.infer(
                     spk_audio_prompt=voice,
                     text=synth_text,
@@ -309,9 +327,10 @@ def concatenate_audio_actions(
                     max_text_tokens_per_segment=max_tokens,
                     verbose=False,
                     return_timestamps=need_timestamps,
-                    presegmented_texts=[
-                        unit.synthesis_text for unit in text_units
-                    ],
+                    presegmented_segments=text_units,
+                    connect_selector=selector,
+                    connect_speech_speed=speed,
+                    connect_debug_dir=action_debug_dir,
                 )
                 waveform, sr = torchaudio.load(temp_segment_path)
                 sample_rate = sr
@@ -407,6 +426,23 @@ def main():
     parser.add_argument("--source_subtitle", type=str, default=None, help="Source SRT or JSON subtitle for segment regeneration")
     parser.add_argument("--regenerate_segments", type=str, default=None, help="JSON array of [start, end, replacement text, speechSpeed] items")
     parser.add_argument("--debug_segments_dir", type=str, default=None, help="Directory for generated replacement WAVs and metadata (default: output_stem_debug_segments)")
+    parser.add_argument("--connect_candidates", type=int, default=3, help="Candidates generated for each connect segment (1-5)")
+    parser.add_argument("--connect_max_gap_ms", type=float, default=None, help="Optional hard limit for the speed-adjusted internal connect gap in milliseconds")
+    parser.add_argument("--connect_aligner_model", type=str, default="fa-zh", help="FunASR timestamp model name or local path")
+    parser.add_argument("--connect_aligner_device", type=str, default="cpu", help="Connect aligner device; first release supports cpu only")
+    parser.add_argument("--connect_debug_dir", type=str, default=None, help="Connect candidate debug directory (default: output_stem_connect_debug)")
+    parser.add_argument(
+        "--connect_processing",
+        choices=("conservative", "off"),
+        default="conservative",
+        help="Conservative low-energy processing inside connect spans",
+    )
+    parser.add_argument(
+        "--connect_max_shorten_ms",
+        type=float,
+        default=120.0,
+        help="Maximum total shortening for one connect character boundary",
+    )
     
     # Performance arguments
     parser.add_argument("--fp16", action="store_true", help="Enable FP16 inference (Highly recommended for RTX GPUs)")
@@ -458,6 +494,27 @@ def main():
             if mode == "regeneration"
             else None
         )
+        ConnectSelectionOptions(
+            candidate_count=args.connect_candidates,
+            max_gap_ms=args.connect_max_gap_ms,
+        )
+        ConservativeProcessingOptions(
+            maximum_shorten_ms=args.connect_max_shorten_ms,
+        )
+        if args.connect_aligner_device != "cpu":
+            raise ValueError("--connect_aligner_device currently supports cpu only.")
+        validate_connect_debug_path(
+            resolve_connect_debug_dir(args.output, args.connect_debug_dir),
+            [
+                args.output,
+                args.srt,
+                args.json_subtitle,
+                args.source_audio,
+                args.source_subtitle,
+                args.voice,
+                args.emo,
+            ],
+        )
         if regeneration_options is not None:
             validate_regeneration_paths(regeneration_options)
             if args.speed != 1.0:
@@ -503,8 +560,13 @@ def main():
                 request: ReplacementRequest, output_path: str
             ) -> None:
                 """Synthesize one replacement segment with current CLI options."""
+                replacement_counter["value"] += 1
                 replacement_actions = parse_text_actions(
                     request.text, markup_version=args.markup_version
+                )
+                replacement_debug_dir = os.path.join(
+                    connect_debug_root,
+                    f"replacement_{replacement_counter['value']:03d}",
                 )
                 concatenate_audio_actions(
                     actions=replacement_actions,
@@ -520,6 +582,13 @@ def main():
                     max_char_len=args.max_char_len,
                     markup_version=args.markup_version,
                     boundary_silence=0.0,
+                    connect_candidates=args.connect_candidates,
+                    connect_max_gap_ms=args.connect_max_gap_ms,
+                    connect_aligner_model=args.connect_aligner_model,
+                    connect_aligner_device=args.connect_aligner_device,
+                    connect_debug_dir=replacement_debug_dir,
+                    connect_processing=args.connect_processing,
+                    connect_max_shorten_ms=args.connect_max_shorten_ms,
                 )
 
             def clean_replacement_subtitle(text: str) -> str:
@@ -533,6 +602,11 @@ def main():
                     if action_type == "text"
                 )
 
+            replacement_counter = {"value": 0}
+            connect_debug_root = resolve_connect_debug_dir(
+                args.output,
+                args.connect_debug_dir,
+            )
             result = regenerate_audio_segments(
                 options=regeneration_options,
                 requests=replacement_requests,
@@ -569,6 +643,16 @@ def main():
             max_char_len=args.max_char_len,
             markup_version=args.markup_version,
             boundary_silence=args.boundary_silence,
+            connect_candidates=args.connect_candidates,
+            connect_max_gap_ms=args.connect_max_gap_ms,
+            connect_aligner_model=args.connect_aligner_model,
+            connect_aligner_device=args.connect_aligner_device,
+            connect_debug_dir=resolve_connect_debug_dir(
+                args.output,
+                args.connect_debug_dir,
+            ),
+            connect_processing=args.connect_processing,
+            connect_max_shorten_ms=args.connect_max_shorten_ms,
         )
 
         print(f"\n>> Success! Audio saved to: {args.output}")

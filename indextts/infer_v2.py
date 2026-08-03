@@ -359,7 +359,10 @@ class IndexTTS2:
               emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_segment=120, stream_return=False, more_segment_before=0,
-              return_timestamps=False, presegmented_texts=None, **generation_kwargs):
+              return_timestamps=False, presegmented_texts=None,
+              presegmented_segments=None, connect_selector=None,
+              connect_speech_speed=1.0, connect_debug_dir=None,
+              **generation_kwargs):
         if stream_return:
             return self.infer_generator(
                 spk_audio_prompt, text, output_path,
@@ -369,6 +372,10 @@ class IndexTTS2:
                 verbose, max_text_tokens_per_segment, stream_return, more_segment_before,
                 return_timestamps=return_timestamps,
                 presegmented_texts=presegmented_texts,
+                presegmented_segments=presegmented_segments,
+                connect_selector=connect_selector,
+                connect_speech_speed=connect_speech_speed,
+                connect_debug_dir=connect_debug_dir,
                 **generation_kwargs
             )
         else:
@@ -381,6 +388,10 @@ class IndexTTS2:
                     verbose, max_text_tokens_per_segment, stream_return, more_segment_before,
                     return_timestamps=return_timestamps,
                     presegmented_texts=presegmented_texts,
+                    presegmented_segments=presegmented_segments,
+                    connect_selector=connect_selector,
+                    connect_speech_speed=connect_speech_speed,
+                    connect_debug_dir=connect_debug_dir,
                     **generation_kwargs
                 ))[0]
                 if return_timestamps:
@@ -394,7 +405,10 @@ class IndexTTS2:
               emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_segment=120, stream_return=False, quick_streaming_tokens=0,
-              return_timestamps=False, presegmented_texts=None, **generation_kwargs):
+              return_timestamps=False, presegmented_texts=None,
+              presegmented_segments=None, connect_selector=None,
+              connect_speech_speed=1.0, connect_debug_dir=None,
+              **generation_kwargs):
         print(">> starting inference...")
         self._set_gr_progress(0, "starting inference...")
         if verbose:
@@ -511,7 +525,12 @@ class IndexTTS2:
             emo_cond_emb = self.cache_emo_cond
 
         self._set_gr_progress(0.1, "text processing...")
-        if presegmented_texts is None:
+        if presegmented_texts is not None and presegmented_segments is not None:
+            raise ValueError(
+                "Pass either presegmented_texts or presegmented_segments, not both."
+            )
+        forced_segments = None
+        if presegmented_texts is None and presegmented_segments is None:
             text_tokens_list = self.tokenizer.tokenize(text)
             segments = self.tokenizer.split_segments(
                 text_tokens_list,
@@ -520,24 +539,36 @@ class IndexTTS2:
             )
         else:
             # Preserve caller-provided subtitle boundaries without merging or splitting.
-            if not isinstance(presegmented_texts, (list, tuple)) or not presegmented_texts:
-                raise ValueError("presegmented_texts must be a non-empty sequence.")
+            supplied_segments = (
+                presegmented_segments
+                if presegmented_segments is not None
+                else presegmented_texts
+            )
+            if not isinstance(supplied_segments, (list, tuple)) or not supplied_segments:
+                raise ValueError("presegmented segments must be a non-empty sequence.")
+            if presegmented_segments is not None:
+                forced_segments = list(presegmented_segments)
             segments = []
             text_tokens_list = []
-            for segment_index, segment_text in enumerate(presegmented_texts, 1):
+            for segment_index, supplied_segment in enumerate(supplied_segments, 1):
+                segment_text = (
+                    supplied_segment.synthesis_text
+                    if presegmented_segments is not None
+                    else supplied_segment
+                )
                 if not isinstance(segment_text, str) or not segment_text.strip():
                     raise ValueError(
-                        f"presegmented_texts #{segment_index} must be non-empty."
+                        f"presegmented segment #{segment_index} must be non-empty."
                     )
                 segment_tokens = self.tokenizer.tokenize(segment_text)
                 if len(segment_tokens) > max_text_tokens_per_segment:
                     raise ValueError(
-                        f"presegmented_texts #{segment_index} exceeds "
+                        f"presegmented segment #{segment_index} exceeds "
                         f"max_text_tokens_per_segment={max_text_tokens_per_segment}."
                     )
                 if not segment_tokens:
                     raise ValueError(
-                        f"presegmented_texts #{segment_index} produced no tokens."
+                        f"presegmented segment #{segment_index} produced no tokens."
                     )
                 segments.append(segment_tokens)
                 text_tokens_list.extend(segment_tokens)
@@ -575,10 +606,13 @@ class IndexTTS2:
         silence = None # for stream_return
         timestamps = []
         current_time = 0.0
-        for seg_idx, sent in enumerate(segments):
-            self._set_gr_progress(0.2 + 0.7 * seg_idx / segments_count,
-                                  f"speech synthesis {seg_idx + 1}/{segments_count}...")
+        if stream_return and connect_selector is not None:
+            raise ValueError("connect candidate selection does not support streaming.")
 
+        def generate_segment_candidate(sent):
+            """Generate one waveform while reusing current inference context."""
+            nonlocal gpt_gen_time, gpt_forward_time
+            nonlocal s2mel_time, bigvgan_time, has_warned
             text_tokens = self.tokenizer.convert_tokens_to_ids(sent)
             text_tokens = torch.tensor(text_tokens, dtype=torch.int32, device=self.device).unsqueeze(0)
             if verbose:
@@ -720,22 +754,63 @@ class IndexTTS2:
 
                 if verbose:
                     print(f"wav shape: {wav.shape}", "min:", wav.min(), "max:", wav.max())
-                wavs.append(wav.cpu())  # to cpu before saving
-                if return_timestamps:
-                    text_tokens = self.tokenizer.convert_tokens_to_ids(sent)
-                    decoded_text = self.tokenizer.decode(text_tokens).strip()
-                    duration = wav.shape[-1] / sampling_rate
-                    timestamps.append({
-                        "start": round(current_time, 3),
-                        "end": round(current_time + duration, 3),
-                        "text": decoded_text
-                    })
-                    current_time += duration + (interval_silence / 1000.0)
-                if stream_return:
-                    yield wav.cpu()
-                    if silence == None:
-                        silence = self.interval_silence(wavs, sampling_rate=sampling_rate, interval_silence=interval_silence)
-                    yield silence
+                return wav.cpu()
+
+        for seg_idx, sent in enumerate(segments):
+            self._set_gr_progress(0.2 + 0.7 * seg_idx / segments_count,
+                                  f"speech synthesis {seg_idx + 1}/{segments_count}...")
+            forced_segment = (
+                forced_segments[seg_idx]
+                if forced_segments is not None
+                else None
+            )
+            has_connect = bool(
+                forced_segment is not None and forced_segment.connect_spans
+            )
+            if has_connect and connect_selector is None:
+                raise ValueError("connect segment requires a candidate selector.")
+            if has_connect and not connect_debug_dir:
+                raise ValueError("connect segment requires a debug directory.")
+            candidate_count = (
+                connect_selector.options.candidate_count if has_connect else 1
+            )
+            candidate_wavs = [
+                generate_segment_candidate(sent)
+                for _ in range(candidate_count)
+            ]
+            if has_connect:
+                selection = connect_selector.select(
+                    segment=forced_segment,
+                    candidate_waveforms=candidate_wavs,
+                    sample_rate=sampling_rate,
+                    speech_speed=connect_speech_speed,
+                    segment_index=seg_idx + 1,
+                    debug_dir=connect_debug_dir,
+                )
+                wav = selection.waveform
+                print(
+                    f">> [connect] segment {seg_idx + 1} selected "
+                    f"candidate {selection.selected_candidate_index}/{candidate_count} "
+                    f"version={selection.selected_version}"
+                )
+            else:
+                wav = candidate_wavs[0]
+            wavs.append(wav)
+            if return_timestamps:
+                text_tokens = self.tokenizer.convert_tokens_to_ids(sent)
+                decoded_text = self.tokenizer.decode(text_tokens).strip()
+                duration = wav.shape[-1] / sampling_rate
+                timestamps.append({
+                    "start": round(current_time, 3),
+                    "end": round(current_time + duration, 3),
+                    "text": decoded_text
+                })
+                current_time += duration + (interval_silence / 1000.0)
+            if stream_return:
+                yield wav
+                if silence == None:
+                    silence = self.interval_silence(wavs, sampling_rate=sampling_rate, interval_silence=interval_silence)
+                yield silence
         end_time = time.perf_counter()
 
         self._set_gr_progress(0.9, "saving audio...")

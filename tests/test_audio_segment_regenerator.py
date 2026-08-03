@@ -267,12 +267,11 @@ class PathValidationTests(unittest.TestCase):
             output_audio = Path(temp_dir) / "output.mp3"
             output_audio.write_bytes(b"existing")
             options = RegenerationOptions(
-                str(source_audio),
-                str(source_subtitle),
-                str(output_audio),
-                str(Path(temp_dir) / "output.srt"),
-                None,
-                80,
+                source_audio=str(source_audio),
+                source_subtitle=str(source_subtitle),
+                output_audio=str(output_audio),
+                output_srt=str(Path(temp_dir) / "output.srt"),
+                output_json=None,
             )
             with self.assertRaisesRegex(ValueError, "already exists"):
                 validate_regeneration_paths(options)
@@ -282,12 +281,11 @@ class PathValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             source_audio, source_subtitle = self.create_source_files(temp_dir)
             options = RegenerationOptions(
-                str(source_audio),
-                str(source_subtitle),
-                str(source_audio),
-                str(Path(temp_dir) / "output.srt"),
-                None,
-                80,
+                source_audio=str(source_audio),
+                source_subtitle=str(source_subtitle),
+                output_audio=str(source_audio),
+                output_srt=str(Path(temp_dir) / "output.srt"),
+                output_json=None,
             )
             with self.assertRaisesRegex(ValueError, "must not match"):
                 validate_regeneration_paths(options)
@@ -361,12 +359,11 @@ class AudioRegenerationTests(unittest.TestCase):
 
             result = regenerate_audio_segments(
                 options=RegenerationOptions(
-                    str(source_audio),
-                    str(source_subtitle),
-                    str(output_audio),
-                    str(output_srt),
-                    str(output_json),
-                    80,
+                    source_audio=str(source_audio),
+                    source_subtitle=str(source_subtitle),
+                    output_audio=str(output_audio),
+                    output_srt=str(output_srt),
+                    output_json=str(output_json),
                 ),
                 requests=[ReplacementRequest(0.0, 1.0, "new", 1.25)],
                 segment_generator=fake_segment_generator,
@@ -415,12 +412,11 @@ class AudioRegenerationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
                 regenerate_audio_segments(
                     options=RegenerationOptions(
-                        str(source_audio),
-                        str(source_subtitle),
-                        str(output_audio),
-                        str(output_srt),
-                        None,
-                        80,
+                        source_audio=str(source_audio),
+                        source_subtitle=str(source_subtitle),
+                        output_audio=str(output_audio),
+                        output_srt=str(output_srt),
+                        output_json=None,
                     ),
                     requests=[ReplacementRequest(0.0, 1.0, "new", 1.0)],
                     segment_generator=failing_generator,

@@ -336,6 +336,9 @@ tts.infer(voice, text, 'gen.wav')
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-08-02 | `connect` 默认增加保守波形处理：三个候选分别只在标签内部已对齐的连续低能量区缩短停顿，处理版重新对齐并复检；不安全时回退原版，最终字幕按选中波形的实际采样数计时。 |
+| 2026-08-02 | 修正 `connect` 合格策略：`fa-zh` token 间隔默认只用于候选相对排序，不再用未经标定的 `80ms` 绝对值误杀全部候选；显式传入 `--connect_max_gap_ms` 时才启用硬 SLA。 |
+| 2026-08-02 | `connect` 改为真实声学候选择优：仅含标记的 segment 生成三候选，使用 FunASR `fa-zh` 字级对齐按最终语速评分；全部不合格时失败并保留调试证据。 |
 | 2026-08-02 | 预拆字幕改为一次 IndexTTS 推理中的强制 segments：整篇共享情绪上下文和模型拼接逻辑，字幕与真实 segment 时间戳一一对应。 |
 | 2026-08-02 | 正常合成改为字幕语义单元生成前拆分，以真实生成时间构建字幕；禁止任何生成后字符比例拆分。 |
 | 2026-08-02 | 强化精确字幕约束：任何模式都禁止按 `max_char_len` 或字符比例二次拆分时间；局部替换字幕覆盖该片段完整实际时长。 |
@@ -368,6 +371,13 @@ uv run python cli_v2.py \
 - `--speed`：仅用于原有整段合成模式；局部重合成从每个片段读取 `speechSpeed`。
 - `--voice`、`--emo`、`--alpha`、`--emo_text`、`--max_tokens` 和 `--markup_version`：沿用现有含义，仅作用于新片段。
 - `--max_char_len`：只控制生成前字幕语义单元的最大显示长度；所有单元在一次 IndexTTS 任务中作为强制 segments 生成，字幕使用模型返回的真实 segment 时间戳，不参与生成后时间拆分。
+- `--connect_candidates`：每个含 `connect` 的强制 segment 生成的候选数量，范围 `1` 至 `5`，默认 `3`；无 `connect` 时仍只生成一次。
+- `--connect_max_gap_ms`：可选的标签内部最大感知字间停顿硬 SLA。默认不设置，仅按整段 `--speed` 或当前替换片段的 `speechSpeed` 折算结果对候选排序；只有业务已用真实样本标定阈值时才建议传入。
+- `--connect_aligner_model`：FunASR 时间戳模型，默认 `fa-zh`，生产环境可传预下载的本地模型目录。
+- `--connect_aligner_device`：首版只支持 `cpu`，避免与 IndexTTS 争用 GPU。
+- `--connect_debug_dir`：默认 `<输出文件名>_connect_debug/`；保存每个候选 WAV、对齐 JSON 和最终 `selection.json`。局部替换时按 `replacement_XXX/action_XXX/segment_XXX/` 隔离。
+- `--connect_processing`：默认 `conservative`，对三个候选分别执行受保护的低能量停顿缩短；设为 `off` 时保留 Best-of-3 候选择优，但完全不编辑波形。
+- `--connect_max_shorten_ms`：单个 `connect` 字符边界最多缩短的总毫秒数，默认 `120`。这是上限，不承诺一定删除；未找到足够长的安全低能量区时保持原波形。
 
 输入限制：
 
@@ -384,15 +394,38 @@ uv run python cli_v2.py \
 本功能需要在安装了项目完整依赖的服务器环境验证。以下前两组测试不初始化 IndexTTS2 模型；完整烟测需要 GPU：
 
 ```bash
+uv sync --frozen
+uv lock --check
+uv run python -m unittest tests.test_connect_markup tests.test_connect_candidate_selector tests.test_connect_waveform_processor -v
 uv run python -m unittest tests.test_cli_v2_subtitles -v
 uv run python -m unittest tests.test_audio_segment_regenerator.ParserTests tests.test_audio_segment_regenerator.TimelineTests tests.test_audio_segment_regenerator.CliModeTests tests.test_audio_segment_regenerator.PathValidationTests -v
 uv run python -m unittest tests.test_audio_segment_regenerator.AudioRegenerationTests -v
-uv run python -m py_compile cli_v2.py indextts/infer_v2.py audio_segment_regenerator.py tests/test_cli_v2_subtitles.py tests/test_audio_segment_regenerator.py
+uv run python -m py_compile cli_v2.py indextts/infer_v2.py audio_segment_regenerator.py connect_markup.py connect_candidate_selector.py connect_candidate_pipeline.py connect_waveform_processor.py tests/test_cli_v2_subtitles.py tests/test_audio_segment_regenerator.py
 ```
 
 预期结果：测试全部显示 `OK`，`py_compile` 无输出且退出码为 `0`。
 
+预热并检查 `fa-zh` 模型：
+
+```bash
+uv run python -c 'from funasr import AutoModel; m=AutoModel(model="fa-zh", model_revision="v2.0.4", device="cpu"); print(m.model_path)'
+```
+
+部署时记录输出的本地目录，并可通过 `--connect_aligner_model` 显式传入。运行期使用 `disable_update=True`，不会主动更新模型。
+
+模型信息：[iic/speech_timestamp_prediction-v1-16k-offline](https://modelscope.cn/models/iic/speech_timestamp_prediction-v1-16k-offline)（Apache License 2.0）。适配器会把对齐文稿转换成空格分隔的 CJK token，并严格要求返回的毫秒时间戳数量、顺序与 token 一致。
+
+服务器可使用模型自带样例做离线烟测：
+
+```bash
+uv run python -c 'from funasr import AutoModel; m=AutoModel(model="fa-zh", model_revision="v2.0.4", device="cpu", disable_update=True); print(m.generate(input=(f"{m.model_path}/example/asr_example.wav", f"{m.model_path}/example/text.txt"), data_type=("sound", "text")))'
+```
+
 ### 服务器 GPU 手工烟测
+
+完整的 `connect` 依赖、强制对齐、GPU A/B、字幕时间轴和失败不发布验收见 [connect_continuous_speech_server_test_zh.md](connect_continuous_speech_server_test_zh.md)。
+
+本次保守波形处理的最终实施流程、参数、回退规则、调试结构和跨项目代码映射见 [connect_conservative_waveform_processing_implementation_zh.md](connect_conservative_waveform_processing_implementation_zh.md)。
 
 先确认输出目标不存在，并记录输入文件哈希：
 
@@ -418,6 +451,9 @@ uv run python -c 'import torchaudio; i=torchaudio.info("/data/index-tts/repaired
 6. SRT 与 JSON 的字幕文本及起止时间一致。
 7. JSON 的 `audio_file`、`sample_rate`、`total_seconds` 与新 MP3 一致。
 8. 最后一条字幕结束时间不超过新 MP3 总时长。
+9. 含 `connect` 的 segment 只生成三候选；其他 segment 仍生成一个候选。
+10. `selection.json` 中 `selectedVersion` 为 `original` 或 `processed`；如果选中 `processed`，其 `totalRemovedSamples` 必须大于零，且处理后强制对齐及质量复检均通过。
+11. `[connect:课程门户首页]副屏组件` 只改变“课程门户首页”内部连续性，不强制连接后面的“副屏组件”。
 
 失败用例检查：
 
