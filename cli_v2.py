@@ -446,7 +446,12 @@ def main():
     
     # Performance arguments
     parser.add_argument("--fp16", action="store_true", help="Enable FP16 inference (Highly recommended for RTX GPUs)")
-    parser.add_argument("--compile", action="store_true", default=True, help="Enable torch.compile optimization")
+    parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable torch.compile optimization",
+    )
     
     # Emotion arguments
     parser.add_argument("--emo", type=str, default=None, help="Path to emotion reference audio (Optional)")
