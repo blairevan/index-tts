@@ -33,6 +33,7 @@ from transformers import AutoTokenizer
 from modelscope import AutoModelForCausalLM
 from huggingface_hub import hf_hub_download, utils as hf_utils
 import safetensors
+from tokenizer_contract import count_model_tokens
 from transformers import SeamlessM4TFeatureExtractor
 import random
 import torch.nn.functional as F
@@ -609,16 +610,20 @@ class IndexTTS2:
                     raise ValueError(
                         f"presegmented segment #{segment_index} must be non-empty."
                     )
-                segment_tokens = self.tokenizer.tokenize(segment_text)
-                if len(segment_tokens) > max_text_tokens_per_segment:
+                segment_token_count = count_model_tokens(
+                    self.tokenizer,
+                    segment_text,
+                )
+                if segment_token_count > max_text_tokens_per_segment:
                     raise ValueError(
                         f"presegmented segment #{segment_index} exceeds "
                         f"max_text_tokens_per_segment={max_text_tokens_per_segment}."
                     )
-                if not segment_tokens:
+                if segment_token_count == 0:
                     raise ValueError(
                         f"presegmented segment #{segment_index} produced no tokens."
                     )
+                segment_tokens = self.tokenizer.tokenize(segment_text)
                 segments.append(segment_tokens)
                 text_tokens_list.extend(segment_tokens)
         segments_count = len(segments)

@@ -264,6 +264,69 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             [group.segment.synthesis_text for group in groups],
         )
 
+    def test_rejects_string_tokenizer_output(self) -> None:
+        """Reject a tokenizer string instead of counting its characters."""
+        class StringTokenizer:
+            """Return one malformed string from tokenization."""
+
+            def tokenize(self, _text):
+                """Return a string that violates the token sequence contract."""
+                return "token"
+
+        units = cli_v2.split_text_for_synthesis("第一句。", max_char_len=40)
+
+        with self.assertRaisesRegex(
+            TypeError,
+            r"^Tokenizer must return a sequence of token strings\.$",
+        ):
+            cli_v2.build_coherent_synthesis_groups(
+                units,
+                tokenizer=StringTokenizer(),
+                max_tokens=120,
+            )
+
+    def test_rejects_dictionary_tokenizer_output(self) -> None:
+        """Reject a tokenizer mapping instead of counting its keys."""
+        class DictionaryTokenizer:
+            """Return one malformed dictionary from tokenization."""
+
+            def tokenize(self, _text):
+                """Return a mapping that violates the token sequence contract."""
+                return {"token": "value"}
+
+        units = cli_v2.split_text_for_synthesis("第一句。", max_char_len=40)
+
+        with self.assertRaisesRegex(
+            TypeError,
+            r"^Tokenizer must return a sequence of token strings\.$",
+        ):
+            cli_v2.build_coherent_synthesis_groups(
+                units,
+                tokenizer=DictionaryTokenizer(),
+                max_tokens=120,
+            )
+
+    def test_rejects_non_string_tokenizer_item(self) -> None:
+        """Reject a tokenizer sequence containing a non-string token."""
+        class IntegerItemTokenizer:
+            """Return one malformed integer token from tokenization."""
+
+            def tokenize(self, _text):
+                """Return a sequence that violates the token item contract."""
+                return [1]
+
+        units = cli_v2.split_text_for_synthesis("第一句。", max_char_len=40)
+
+        with self.assertRaisesRegex(
+            TypeError,
+            r"^Tokenizer must return a sequence of token strings\.$",
+        ):
+            cli_v2.build_coherent_synthesis_groups(
+                units,
+                tokenizer=IntegerItemTokenizer(),
+                max_tokens=120,
+            )
+
 
     def test_whisperx_boundaries_preserve_raw_leading_time(self) -> None:
         """Preserve the acoustic leading interval reported by WhisperX."""

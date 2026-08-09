@@ -4,7 +4,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Sequence
 
 from audio_segment_regenerator import (
     RegenerationOptions,
@@ -30,6 +30,7 @@ from runtime_config import (
     apply_offline_environment,
     load_runtime_config,
 )
+from tokenizer_contract import TextTokenCounter, count_model_tokens
 from whisperx_alignment import WhisperXAligner, build_sentence_boundaries
 
 MAX_TEXT_TOKENS_PER_SEGMENT = 120
@@ -47,13 +48,6 @@ class CoherentSynthesisGroup:
 
     segment: ForcedSegment
     subtitle_units: tuple[ForcedSegment, ...]
-
-
-class TextTokenCounter(Protocol):
-    """Describe the tokenizer operation required for synthesis planning."""
-
-    def tokenize(self, text: str) -> Sequence[object]:
-        """Return the model tokens for one synthesis string."""
 
 
 @dataclass(frozen=True)
@@ -300,7 +294,7 @@ def build_coherent_synthesis_groups(
         """Check a candidate group against the configured character or token limit."""
         merged = _merge_forced_segments(candidate)
         if tokenizer is not None:
-            return len(tokenizer.tokenize(merged.synthesis_text)) > max_tokens
+            return count_model_tokens(tokenizer, merged.synthesis_text) > max_tokens
         return len(merged.synthesis_text) > max_synthesis_chars
 
     groups: list[CoherentSynthesisGroup] = []
