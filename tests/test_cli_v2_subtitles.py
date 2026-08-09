@@ -142,6 +142,184 @@ class CLIConfigurationTests(unittest.TestCase):
 class PreSynthesisSubtitleTests(unittest.TestCase):
     """Verify semantic subtitle splitting happens before synthesis."""
 
+    def _run_characterized_action_pipeline(
+        self,
+        *,
+        actions,
+        speed: float = 1.0,
+        leading_silence: float = 0.0,
+        trailing_silence: float = 0.0,
+        active_start_seconds: float | None = 0.0,
+        stretched_frames: int | None = None,
+        subtitle_offset: str = "0",
+    ) -> tuple[list[dict[str, object]], dict[str, object]]:
+        """Run the legacy action pipeline with deterministic audio doubles."""
+
+        class FakeWaveform:
+            """Represent audio only by its channel and frame dimensions."""
+
+            def __init__(self, frames: int, channels: int = 1) -> None:
+                """Store deterministic dimensions for orchestration assertions."""
+                self.shape = (channels, frames)
+
+        generated_frames: dict[str, int] = {}
+        saved_frames: dict[str, int] = {}
+        padding_calls: list[tuple[float, float]] = []
+
+        class FakeTTS:
+            """Materialize one second of audio for every text action."""
+
+            def infer(self, **kwargs):
+                """Register the generated segment and its model timestamp."""
+                generated_frames[kwargs["output_path"]] = 22050
+                return None, [{"start": 0.0, "end": 1.0, "text": kwargs["text"]}]
+
+        def concatenate_waveforms(waveforms, dim):
+            """Combine fake frame counts along the requested audio dimension."""
+            self.assertEqual(-1, dim)
+            return FakeWaveform(
+                sum(waveform.shape[-1] for waveform in waveforms),
+                waveforms[0].shape[0],
+            )
+
+        def create_silence(channels, samples, dtype):
+            """Create a fake silence waveform with the requested dimensions."""
+            self.assertIs(torch_stub.float32, dtype)
+            return FakeWaveform(samples, channels)
+
+        def load_waveform(path):
+            """Load generated or published fake frame counts at 22050 Hz."""
+            frames = (
+                saved_frames[path]
+                if path in saved_frames
+                else generated_frames[path]
+            )
+            return FakeWaveform(frames), 22050
+
+        def save_waveform(path, waveform, sample_rate):
+            """Record the latest published frame count."""
+            self.assertEqual(22050, sample_rate)
+            saved_frames[path] = waveform.shape[-1]
+
+        def change_speed(path, requested_speed):
+            """Replace the output with the characterized stretched duration."""
+            self.assertEqual(speed, requested_speed)
+            if stretched_frames is not None:
+                saved_frames[path] = stretched_frames
+
+        def pad_boundaries(waveform, sample_rate, padding):
+            """Record asymmetric padding and extend the fake waveform."""
+            padding_calls.append(padding)
+            added_frames = round(sum(padding) * sample_rate)
+            return FakeWaveform(waveform.shape[-1] + added_frames)
+
+        torch_stub = types.ModuleType("torch")
+        torch_stub.float32 = object()
+        torch_stub.cat = concatenate_waveforms
+        torch_stub.zeros = create_silence
+        torchaudio_stub = types.ModuleType("torchaudio")
+        torchaudio_stub.load = load_waveform
+        torchaudio_stub.save = save_waveform
+        activity = cli_v2.WaveformActivitySummary(
+            sample_count=22050,
+            duration_seconds=1.0,
+            peak_amplitude=1.0,
+            activity_threshold=0.01,
+            active_start_seconds=active_start_seconds,
+            active_end_seconds=1.0,
+        )
+
+        with patch.dict(
+            sys.modules,
+            {"torch": torch_stub, "torchaudio": torchaudio_stub},
+        ), patch.object(
+            cli_v2,
+            "change_audio_speed",
+            side_effect=change_speed,
+        ), patch.object(
+            cli_v2,
+            "pad_waveform_boundaries",
+            side_effect=pad_boundaries,
+        ), patch.object(
+            cli_v2,
+            "summarize_waveform_activity",
+            return_value=activity,
+        ), redirect_stdout(StringIO()):
+            timestamps = cli_v2.concatenate_audio_actions(
+                actions=actions,
+                tts=FakeTTS(),
+                voice="voice.wav",
+                emo=None,
+                alpha=1.0,
+                emo_text=False,
+                max_tokens=120,
+                speed=speed,
+                output_path="output.wav",
+                need_timestamps=True,
+                leading_silence=leading_silence,
+                trailing_silence=trailing_silence,
+                subtitle_offset=subtitle_offset,
+            )
+
+        return timestamps, {
+            "saved_frames": saved_frames,
+            "padding_calls": padding_calls,
+        }
+
+    def test_characterizes_one_text_action_followed_by_pause(self) -> None:
+        """Append pause audio without creating a subtitle for the pause."""
+        timestamps, evidence = self._run_characterized_action_pipeline(
+            actions=[("text", "第一句。"), ("pause", 0.5)],
+        )
+
+        self.assertEqual(
+            [{"start": 0.0, "end": 1.0, "text": "第一句。"}],
+            timestamps,
+        )
+        self.assertEqual(33075, evidence["saved_frames"]["output.wav"])
+
+    def test_characterizes_playback_speed_timestamp_scaling(self) -> None:
+        """Scale timestamps by the measured stretched waveform duration."""
+        timestamps, _evidence = self._run_characterized_action_pipeline(
+            actions=[("text", "第一句。")],
+            speed=0.5,
+            stretched_frames=44100,
+        )
+
+        self.assertEqual(
+            [{"start": 0.0, "end": 2.0, "text": "第一句。"}],
+            timestamps,
+        )
+
+    def test_characterizes_separate_leading_and_trailing_padding(self) -> None:
+        """Shift subtitles by leading padding but not trailing padding."""
+        timestamps, evidence = self._run_characterized_action_pipeline(
+            actions=[("text", "第一句。")],
+            leading_silence=100.0,
+            trailing_silence=200.0,
+        )
+
+        self.assertEqual([(0.1, 0.2)], evidence["padding_calls"])
+        self.assertEqual(28665, evidence["saved_frames"]["output.wav"])
+        self.assertEqual(
+            [{"start": 0.1, "end": 1.1, "text": "第一句。"}],
+            timestamps,
+        )
+
+    def test_characterizes_auto_offset_preserving_first_subtitle_start(self) -> None:
+        """Keep the first start fixed while shortening its end by active start."""
+        timestamps, _evidence = self._run_characterized_action_pipeline(
+            actions=[("text", "第一句。")],
+            leading_silence=300.0,
+            active_start_seconds=0.2,
+            subtitle_offset="auto",
+        )
+
+        self.assertEqual(
+            [{"start": 0.3, "end": 1.1, "text": "第一句。"}],
+            timestamps,
+        )
+
     def test_summarizes_waveform_activity_for_timing_diagnostics(self) -> None:
         """Report actual non-silent waveform bounds without changing the audio."""
         import torch

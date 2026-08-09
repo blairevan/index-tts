@@ -1,10 +1,15 @@
+from __future__ import annotations
+
 import argparse
 import math
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
+
+if TYPE_CHECKING:
+    import torch
 
 from audio_segment_regenerator import (
     RegenerationOptions,
@@ -58,6 +63,8 @@ class SynthesisActionPlan:
     action_type: str
     value: str | float
     groups: tuple[CoherentSynthesisGroup, ...]
+    synthesis_text: str | None
+    timeline_start_seconds: float = 0.0
 
     @property
     def has_connect(self) -> bool:
@@ -75,6 +82,16 @@ class WaveformActivitySummary:
     activity_threshold: float | None
     active_start_seconds: float | None
     active_end_seconds: float | None
+
+
+@dataclass(frozen=True)
+class SynthesisActionResult:
+    """Hold audio and local timing data produced by one synthesis action."""
+
+    waveform: torch.Tensor
+    sample_rate: int
+    timestamps: tuple[dict[str, object], ...]
+    active_start_seconds: float | None
 
 
 def summarize_waveform_activity(
@@ -379,6 +396,11 @@ def build_synthesis_action_plans(
                 action_type=action_type,
                 value=value,
                 groups=groups,
+                synthesis_text=(
+                    clean_text_for_synthesis(value, markup_version=markup_version)
+                    if action_type == "text" and isinstance(value, str)
+                    else None
+                ),
             )
         )
     return plans
@@ -433,6 +455,7 @@ def build_coherent_group_subtitles(
     generated_duration: float,
     audio_path: str,
     alignment_resolver: WhisperXAligner | None = None,
+    round_timestamps: bool = True,
 ):
     """Build readable subtitle boundaries from continuous group durations."""
     if len(groups) != len(group_timestamps):
@@ -508,10 +531,20 @@ def build_coherent_group_subtitles(
                 for timing in timings
             )
         for unit, (start, end) in zip(group.subtitle_units, boundaries):
+            absolute_start = current_time + start
+            absolute_end = current_time + end
             subtitles.append(
                 {
-                    "start": round(current_time + start, 3),
-                    "end": round(current_time + end, 3),
+                    "start": (
+                        round(absolute_start, 3)
+                        if round_timestamps
+                        else absolute_start
+                    ),
+                    "end": (
+                        round(absolute_end, 3)
+                        if round_timestamps
+                        else absolute_end
+                    ),
                     "text": unit.subtitle_text,
                 }
             )
@@ -632,6 +665,266 @@ def build_connect_selector(
     )
 
 
+def execute_synthesis_action_plan(
+    plan: SynthesisActionPlan,
+    tts: object,
+    voice: str,
+    emo: str | None,
+    alpha: float,
+    emo_text: bool,
+    max_tokens: int,
+    speed: float,
+    temp_dir: str,
+    need_timestamps: bool,
+    connect_candidates: int,
+    connect_max_gap_ms: float | None,
+    connect_aligner_model: str,
+    connect_aligner_device: str,
+    connect_aligner_revision: str,
+    connect_processing: str,
+    connect_max_shorten_ms: float,
+    connect_debug_root: str | None,
+    whisperx_aligner: WhisperXAligner | None,
+) -> SynthesisActionResult:
+    """Execute one precomputed text or pause action without global timing shifts."""
+    import torch
+    import torchaudio
+
+    if plan.action_type == "pause":
+        pause_duration = float(plan.value)
+        sample_rate = 22050
+        waveform = torch.zeros(
+            1,
+            int(sample_rate * pause_duration),
+            dtype=torch.float32,
+        )
+        return SynthesisActionResult(waveform, sample_rate, (), None)
+    if plan.action_type != "text" or plan.synthesis_text is None:
+        raise ValueError(f"Unsupported synthesis action: {plan.action_type}")
+
+    coherent_groups = list(plan.groups)
+    temp_segment_path = os.path.join(
+        temp_dir,
+        f"seg_{plan.action_index}.wav",
+    )
+    selector = build_connect_selector(
+        has_connect=plan.has_connect,
+        connect_candidates=connect_candidates,
+        connect_max_gap_ms=connect_max_gap_ms,
+        connect_aligner_model=connect_aligner_model,
+        connect_aligner_device=connect_aligner_device,
+        connect_aligner_revision=connect_aligner_revision,
+        connect_processing=connect_processing,
+        connect_max_shorten_ms=connect_max_shorten_ms,
+    )
+    action_debug_dir = (
+        os.path.join(connect_debug_root, f"action_{plan.action_index + 1:03d}")
+        if plan.has_connect and connect_debug_root is not None
+        else None
+    )
+    inference_result = tts.infer(
+        spk_audio_prompt=voice,
+        text=plan.synthesis_text,
+        output_path=temp_segment_path,
+        emo_audio_prompt=emo,
+        emo_alpha=alpha,
+        use_emo_text=emo_text,
+        max_text_tokens_per_segment=max_tokens,
+        verbose=False,
+        return_timestamps=need_timestamps,
+        presegmented_segments=[group.segment for group in coherent_groups],
+        connect_selector=selector,
+        connect_speech_speed=speed,
+        connect_debug_dir=action_debug_dir,
+    )
+    waveform, sample_rate = torchaudio.load(temp_segment_path)
+    duration = waveform.shape[-1] / sample_rate
+    activity = summarize_waveform_activity(waveform, sample_rate)
+    print(
+        f">> [timing-debug] generated_action={plan.action_index + 1} "
+        f"samples={activity.sample_count} sample_rate={sample_rate} "
+        f"duration={activity.duration_seconds:.3f} "
+        f"peak={_format_activity_debug_value(activity.peak_amplitude)} "
+        f"activity_threshold="
+        f"{_format_activity_debug_value(activity.activity_threshold)} "
+        f"active_start="
+        f"{_format_timing_debug_value(activity.active_start_seconds)} "
+        f"active_end={_format_timing_debug_value(activity.active_end_seconds)}"
+    )
+    timestamps: tuple[dict[str, object], ...] = ()
+    if need_timestamps:
+        if not isinstance(inference_result, tuple):
+            raise ValueError("IndexTTS returned no segment timestamps.")
+        timestamps = tuple(
+            build_coherent_group_subtitles(
+                coherent_groups,
+                inference_result[1],
+                plan.timeline_start_seconds,
+                duration,
+                temp_segment_path,
+                whisperx_aligner,
+                round_timestamps=False,
+            )
+        )
+        timestamps = tuple(
+            {
+                **timestamp,
+                "start": (
+                    float(timestamp["start"]) - plan.timeline_start_seconds
+                ),
+                "end": (
+                    float(timestamp["end"]) - plan.timeline_start_seconds
+                ),
+            }
+            for timestamp in timestamps
+        )
+    return SynthesisActionResult(
+        waveform=waveform,
+        sample_rate=sample_rate,
+        timestamps=timestamps,
+        active_start_seconds=activity.active_start_seconds,
+    )
+
+
+def assemble_action_waveforms(
+    results: Sequence[SynthesisActionResult],
+) -> tuple[torch.Tensor, int, list[dict[str, object]], float | None]:
+    """Concatenate action audio and translate local timestamps to one timeline."""
+    import torch
+
+    if not results:
+        raise ValueError("At least one synthesis action result is required.")
+    current_time = 0.0
+    timestamps: list[dict[str, object]] = []
+    first_active_start: float | None = None
+    for result in results:
+        if first_active_start is None:
+            first_active_start = result.active_start_seconds
+        timestamps.extend(
+            {
+                **timestamp,
+                "start": round(float(timestamp["start"]) + current_time, 3),
+                "end": round(float(timestamp["end"]) + current_time, 3),
+            }
+            for timestamp in result.timestamps
+        )
+        current_time += result.waveform.shape[-1] / result.sample_rate
+    return (
+        torch.cat([result.waveform for result in results], dim=-1),
+        results[-1].sample_rate,
+        timestamps,
+        first_active_start,
+    )
+
+
+def apply_playback_speed(
+    output_path: str,
+    waveform: torch.Tensor,
+    sample_rate: int,
+    speed: float,
+    timestamps: Sequence[dict[str, object]],
+    need_timestamps: bool,
+) -> tuple[torch.Tensor, int, list[dict[str, object]]]:
+    """Apply file-based playback speed and scale timestamps by measured duration."""
+    import torchaudio
+
+    adjusted_timestamps = [dict(timestamp) for timestamp in timestamps]
+    diagnostic_waveform = waveform
+    diagnostic_sample_rate = sample_rate
+    if speed == 1.0:
+        return (
+            diagnostic_waveform,
+            diagnostic_sample_rate,
+            adjusted_timestamps,
+        )
+
+    original_duration = waveform.shape[-1] / sample_rate
+    change_audio_speed(output_path, speed)
+    if need_timestamps:
+        diagnostic_waveform, diagnostic_sample_rate = torchaudio.load(output_path)
+        stretched_duration = (
+            diagnostic_waveform.shape[-1] / diagnostic_sample_rate
+        )
+        duration_scale = stretched_duration / original_duration
+        for timestamp in adjusted_timestamps:
+            timestamp["start"] = round(
+                float(timestamp["start"]) * duration_scale,
+                3,
+            )
+            timestamp["end"] = round(
+                float(timestamp["end"]) * duration_scale,
+                3,
+            )
+    return diagnostic_waveform, diagnostic_sample_rate, adjusted_timestamps
+
+
+def apply_output_padding(
+    waveform: torch.Tensor,
+    sample_rate: int,
+    leading_ms: float | None,
+    trailing_ms: float | None,
+    timestamps: Sequence[dict[str, object]],
+) -> tuple[torch.Tensor, list[dict[str, object]]]:
+    """Pad output boundaries and shift subtitles by leading silence only."""
+    leading_seconds = (
+        300.0 if leading_ms is None else leading_ms
+    ) / 1000.0
+    trailing_seconds = (
+        300.0 if trailing_ms is None else trailing_ms
+    ) / 1000.0
+    adjusted_timestamps = [dict(timestamp) for timestamp in timestamps]
+    if leading_seconds <= 0 and trailing_seconds <= 0:
+        return waveform, adjusted_timestamps
+    padded_waveform = pad_waveform_boundaries(
+        waveform,
+        sample_rate,
+        (leading_seconds, trailing_seconds),
+    )
+    if leading_seconds > 0:
+        for timestamp in adjusted_timestamps:
+            timestamp["start"] = round(
+                float(timestamp["start"]) + leading_seconds,
+                3,
+            )
+            timestamp["end"] = round(
+                float(timestamp["end"]) + leading_seconds,
+                3,
+            )
+    return padded_waveform, adjusted_timestamps
+
+
+def adjust_subtitle_offsets(
+    timestamps: Sequence[dict[str, object]],
+    subtitle_offset: str,
+    active_start_seconds: float | None,
+) -> list[dict[str, object]]:
+    """Apply the configured subtitle advance while preserving the first start."""
+    adjusted_timestamps = [dict(timestamp) for timestamp in timestamps]
+    offset_seconds = (
+        active_start_seconds or 0.0
+        if subtitle_offset == "auto"
+        else float(subtitle_offset) / 1000.0
+    )
+    if offset_seconds == 0.0:
+        return adjusted_timestamps
+    for index, timestamp in enumerate(adjusted_timestamps):
+        if index == 0:
+            timestamp["end"] = max(
+                float(timestamp["start"]),
+                round(float(timestamp["end"]) - offset_seconds, 3),
+            )
+            continue
+        timestamp["start"] = max(
+            0.0,
+            round(float(timestamp["start"]) - offset_seconds, 3),
+        )
+        timestamp["end"] = max(
+            float(timestamp["start"]),
+            round(float(timestamp["end"]) - offset_seconds, 3),
+        )
+    return adjusted_timestamps
+
+
 def concatenate_audio_actions(
     actions,
     tts,
@@ -665,11 +958,7 @@ def concatenate_audio_actions(
     import torchaudio
     import tempfile
     
-    waveforms = []
-    sample_rate = 22050
-    current_time = 0.0
-    all_timestamps = []
-    first_active_start = None
+    action_results: list[SynthesisActionResult] = []
 
     effective_max_tokens = min(max_tokens, MAX_TEXT_TOKENS_PER_SEGMENT)
     tokenizer = getattr(tts, "tokenizer", None)
@@ -694,118 +983,75 @@ def concatenate_audio_actions(
     )
 
     # Create temporary directory for segment synthesis
+    execution_time = 0.0
     with tempfile.TemporaryDirectory() as temp_dir:
         for plan in plans:
-            idx = plan.action_index
-            action_type = plan.action_type
-            val = plan.value
-            if action_type == 'text':
-                coherent_groups = list(plan.groups)
-                temp_segment_path = os.path.join(temp_dir, f"seg_{idx}.wav")
-                synth_text = clean_text_for_synthesis(
-                    val, markup_version=markup_version
+            execution_plan = replace(
+                plan,
+                timeline_start_seconds=execution_time,
+            )
+            result = execute_synthesis_action_plan(
+                plan=execution_plan,
+                tts=tts,
+                voice=voice,
+                emo=emo,
+                alpha=alpha,
+                emo_text=emo_text,
+                max_tokens=effective_max_tokens,
+                speed=speed,
+                temp_dir=temp_dir,
+                need_timestamps=need_timestamps,
+                connect_candidates=connect_candidates,
+                connect_max_gap_ms=connect_max_gap_ms,
+                connect_aligner_model=connect_aligner_model,
+                connect_aligner_device=connect_aligner_device,
+                connect_aligner_revision=connect_aligner_revision,
+                connect_processing=connect_processing,
+                connect_max_shorten_ms=connect_max_shorten_ms,
+                connect_debug_root=prepared_connect_debug_dir,
+                whisperx_aligner=whisperx_aligner,
+            )
+            if plan.action_type == "pause" and action_results:
+                previous_result = action_results[-1]
+                result = SynthesisActionResult(
+                    waveform=torch.zeros(
+                        previous_result.waveform.shape[0],
+                        int(previous_result.sample_rate * float(plan.value)),
+                        dtype=torch.float32,
+                    ),
+                    sample_rate=previous_result.sample_rate,
+                    timestamps=(),
+                    active_start_seconds=None,
                 )
-                selector = build_connect_selector(
-                    has_connect=plan.has_connect,
-                    connect_candidates=connect_candidates,
-                    connect_max_gap_ms=connect_max_gap_ms,
-                    connect_aligner_model=connect_aligner_model,
-                    connect_aligner_device=connect_aligner_device,
-                    connect_aligner_revision=connect_aligner_revision,
-                    connect_processing=connect_processing,
-                    connect_max_shorten_ms=connect_max_shorten_ms,
-                )
-                action_debug_dir = (
-                    os.path.join(
-                        prepared_connect_debug_dir,
-                        f"action_{idx + 1:03d}",
-                    )
-                    if plan.has_connect and prepared_connect_debug_dir is not None
-                    else None
-                )
-                inference_result = tts.infer(
-                    spk_audio_prompt=voice,
-                    text=synth_text,
-                    output_path=temp_segment_path,
-                    emo_audio_prompt=emo,
-                    emo_alpha=alpha,
-                    use_emo_text=emo_text,
-                    max_text_tokens_per_segment=effective_max_tokens,
-                    verbose=False,
-                    return_timestamps=need_timestamps,
-                    presegmented_segments=[
-                        group.segment for group in coherent_groups
-                    ],
-                    connect_selector=selector,
-                    connect_speech_speed=speed,
-                    connect_debug_dir=action_debug_dir,
-                )
-                waveform, sr = torchaudio.load(temp_segment_path)
-                sample_rate = sr
-                duration = waveform.shape[-1] / sr
-                activity = summarize_waveform_activity(waveform, sr)
-                if first_active_start is None:
-                    first_active_start = activity.active_start_seconds
-                print(
-                    f">> [timing-debug] generated_action={idx + 1} "
-                    f"samples={activity.sample_count} sample_rate={sr} "
-                    f"duration={activity.duration_seconds:.3f} "
-                    f"peak={_format_activity_debug_value(activity.peak_amplitude)} "
-                    f"activity_threshold="
-                    f"{_format_activity_debug_value(activity.activity_threshold)} "
-                    f"active_start="
-                    f"{_format_timing_debug_value(activity.active_start_seconds)} "
-                    f"active_end="
-                    f"{_format_timing_debug_value(activity.active_end_seconds)}"
-                )
-                if need_timestamps:
-                    if not isinstance(inference_result, tuple):
-                        raise ValueError("IndexTTS returned no segment timestamps.")
-                    all_timestamps.extend(
-                        build_coherent_group_subtitles(
-                            coherent_groups,
-                            inference_result[1],
-                            current_time,
-                            duration,
-                            temp_segment_path,
-                            whisperx_aligner,
-                        )
-                    )
-                waveforms.append(waveform)
-                current_time += duration
-                
-            elif action_type == 'pause':
-                pause_duration = val
-                num_channels = waveforms[-1].shape[0] if waveforms else 1
-                silence_samples = int(sample_rate * pause_duration)
-                silence_tensor = torch.zeros(num_channels, silence_samples, dtype=torch.float32)
-                waveforms.append(silence_tensor)
-                current_time += silence_samples / sample_rate
-                
-    if waveforms:
-        final_waveform = torch.cat(waveforms, dim=-1)
+            action_results.append(result)
+            execution_time += result.waveform.shape[-1] / result.sample_rate
+
+    all_timestamps: list[dict[str, object]] = []
+    if action_results:
+        (
+            final_waveform,
+            sample_rate,
+            all_timestamps,
+            first_active_start,
+        ) = assemble_action_waveforms(action_results)
         diagnostic_waveform = final_waveform
         diagnostic_sample_rate = sample_rate
         if os.path.dirname(output_path) != "":
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
         torchaudio.save(output_path, final_waveform, sample_rate)
-        
-        if speed != 1.0:
-            original_duration = final_waveform.shape[-1] / sample_rate
-            change_audio_speed(output_path, speed)
-            if need_timestamps:
-                stretched_waveform, stretched_sample_rate = torchaudio.load(
-                    output_path
-                )
-                stretched_duration = (
-                    stretched_waveform.shape[-1] / stretched_sample_rate
-                )
-                diagnostic_waveform = stretched_waveform
-                diagnostic_sample_rate = stretched_sample_rate
-                duration_scale = stretched_duration / original_duration
-                for sub in all_timestamps:
-                    sub["start"] = round(sub["start"] * duration_scale, 3)
-                    sub["end"] = round(sub["end"] * duration_scale, 3)
+
+        (
+            diagnostic_waveform,
+            diagnostic_sample_rate,
+            all_timestamps,
+        ) = apply_playback_speed(
+            output_path=output_path,
+            waveform=final_waveform,
+            sample_rate=sample_rate,
+            speed=speed,
+            timestamps=all_timestamps,
+            need_timestamps=need_timestamps,
+        )
 
         pre_padding_duration = (
             diagnostic_waveform.shape[-1] / diagnostic_sample_rate
@@ -833,34 +1079,24 @@ def concatenate_audio_actions(
 
         if eff_leading > 0 or eff_trailing > 0:
             padded_waveform, sample_rate = torchaudio.load(output_path)
-            padded_waveform = pad_waveform_boundaries(
-                padded_waveform,
-                sample_rate,
-                (eff_leading, eff_trailing),
+            padded_waveform, all_timestamps = apply_output_padding(
+                waveform=padded_waveform,
+                sample_rate=sample_rate,
+                leading_ms=leading_silence,
+                trailing_ms=trailing_silence,
+                timestamps=all_timestamps,
             )
             torchaudio.save(output_path, padded_waveform, sample_rate)
-            if need_timestamps and eff_leading > 0:
-                for sub in all_timestamps:
-                    sub["start"] = round(sub["start"] + eff_leading, 3)
-                    sub["end"] = round(sub["end"] + eff_leading, 3)
             post_padding_duration = padded_waveform.shape[-1] / sample_rate
         else:
             post_padding_duration = pre_padding_duration
 
         if need_timestamps and all_timestamps:
-            offset_val = 0.0
-            if subtitle_offset == "auto":
-                offset_val = first_active_start if first_active_start is not None else 0.0
-            else:
-                offset_val = float(subtitle_offset) / 1000.0  # Convert ms to seconds
-            
-            if offset_val != 0.0:
-                for i, sub in enumerate(all_timestamps):
-                    if i == 0:
-                        sub["end"] = max(sub["start"], round(sub["end"] - offset_val, 3))
-                    else:
-                        sub["start"] = max(0.0, round(sub["start"] - offset_val, 3))
-                        sub["end"] = max(sub["start"], round(sub["end"] - offset_val, 3))
+            all_timestamps = adjust_subtitle_offsets(
+                timestamps=all_timestamps,
+                subtitle_offset=subtitle_offset,
+                active_start_seconds=first_active_start,
+            )
 
         first_subtitle_start = (
             all_timestamps[0]["start"] if all_timestamps else None
@@ -1022,6 +1258,265 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
     return parser
 
 
+def run_synthesis_mode(
+    args: argparse.Namespace,
+    tts: object,
+    runtime_config: RuntimeConfig,
+) -> None:
+    """Run normal synthesis and publish optional subtitle outputs."""
+    import json
+
+    del runtime_config
+    print(">> Starting synthesis...")
+    print(f"   Text: {args.text}")
+    print(f"   Speaker Voice: {args.voice}")
+    if args.emo:
+        print(f"   Emotion Voice: {args.emo} (Alpha: {args.alpha})")
+    if args.emo_text:
+        print("   Emotion Mode: Auto (Guided by text)")
+
+    need_timestamps = bool(args.srt or args.json_subtitle)
+    whisperx_aligner = (
+        WhisperXAligner(
+            language=args.whisperx_language,
+            device=args.whisperx_device,
+            model_name=args.whisperx_model,
+        )
+        if need_timestamps
+        else None
+    )
+    actions = parse_text_actions(args.text, markup_version=args.markup_version)
+    print(f">> Parsed actions: {actions}")
+    timestamps = concatenate_audio_actions(
+        actions=actions,
+        tts=tts,
+        voice=args.voice,
+        emo=args.emo,
+        alpha=args.alpha,
+        emo_text=args.emo_text,
+        max_tokens=args.max_tokens,
+        speed=args.speed,
+        output_path=args.output,
+        need_timestamps=need_timestamps,
+        max_char_len=args.max_char_len,
+        markup_version=args.markup_version,
+        leading_silence=args.leading_silence,
+        trailing_silence=args.trailing_silence,
+        connect_candidates=args.connect_candidates,
+        connect_max_gap_ms=args.connect_max_gap_ms,
+        connect_aligner_model=args.connect_aligner_model,
+        connect_aligner_device=args.connect_aligner_device,
+        connect_aligner_revision=args.connect_aligner_revision,
+        connect_debug_dir=args.connect_debug_dir,
+        connect_processing=args.connect_processing,
+        connect_max_shorten_ms=args.connect_max_shorten_ms,
+        whisperx_aligner=whisperx_aligner,
+        connect_debug_protected_paths=[
+            args.output,
+            args.srt,
+            args.json_subtitle,
+            args.source_audio,
+            args.source_subtitle,
+            args.voice,
+            args.emo,
+        ],
+    )
+    print(f"\n>> Success! Audio saved to: {args.output}")
+
+    if not need_timestamps or not timestamps:
+        return
+    print("\n>> Generated Subtitles:")
+    for timestamp in timestamps:
+        print(
+            f"   [{timestamp['start']:.3f}s -> "
+            f"{timestamp['end']:.3f}s] {timestamp['text']}"
+        )
+    if args.srt:
+        srt_content = generate_srt(timestamps)
+        if os.path.dirname(args.srt) != "":
+            os.makedirs(os.path.dirname(args.srt), exist_ok=True)
+        with open(args.srt, "w", encoding="utf-8") as output_file:
+            output_file.write(srt_content)
+        print(f">> SRT subtitle saved to: {args.srt}")
+    if not args.json_subtitle:
+        return
+    try:
+        import torchaudio
+
+        info = torchaudio.info(args.output)
+        sample_rate = info.sample_rate
+        total_seconds = round(info.num_frames / info.sample_rate, 2)
+    except Exception:
+        sample_rate = 22050
+        total_seconds = round(float(timestamps[-1]["end"]), 2)
+    json_data = {
+        "audio_file": os.path.basename(args.output),
+        "sample_rate": sample_rate,
+        "total_seconds": total_seconds,
+        "sentences": timestamps,
+    }
+    if os.path.dirname(args.json_subtitle) != "":
+        os.makedirs(os.path.dirname(args.json_subtitle), exist_ok=True)
+    with open(args.json_subtitle, "w", encoding="utf-8") as output_file:
+        json.dump(json_data, output_file, ensure_ascii=False, indent=2)
+    print(f">> JSON subtitle saved to: {args.json_subtitle}")
+
+
+def run_regeneration_mode(
+    args: argparse.Namespace,
+    tts: object,
+    runtime_config: RuntimeConfig,
+) -> None:
+    """Run segment regeneration with current synthesis and alignment options."""
+    del runtime_config
+    replacement_requests = parse_replacements(args.regenerate_segments)
+    requested_debug_segments_dir = resolve_debug_segments_dir(
+        args.output,
+        args.debug_segments_dir,
+    )
+    regeneration_options = RegenerationOptions(
+        source_audio=args.source_audio,
+        source_subtitle=args.source_subtitle,
+        output_audio=args.output,
+        output_srt=args.srt,
+        output_json=args.json_subtitle,
+        debug_segments_dir=allocate_connect_debug_dir(
+            requested_debug_segments_dir
+        ),
+    )
+    print(">> Starting segment regeneration...")
+    print(f"   Source Audio: {args.source_audio}")
+    print(f"   Source Subtitle: {args.source_subtitle}")
+    print(f"   Replacement Count: {len(replacement_requests)}")
+    print(f"   Speaker Voice: {args.voice}")
+    if args.emo:
+        print(f"   Emotion Voice: {args.emo} (Alpha: {args.alpha})")
+    if args.emo_text:
+        print("   Emotion Mode: Auto (Guided by text)")
+
+    replacement_counter = {"value": 0}
+
+    def generate_replacement_segment(
+        request: ReplacementRequest,
+        output_path: str,
+    ) -> None:
+        """Synthesize one replacement segment with current CLI options."""
+        replacement_counter["value"] += 1
+        text_to_synthesize = (
+            "".join(request.text)
+            if isinstance(request.text, list)
+            else request.text
+        )
+        replacement_actions = parse_text_actions(
+            text_to_synthesize,
+            markup_version=args.markup_version,
+        )
+        concatenate_audio_actions(
+            actions=replacement_actions,
+            tts=tts,
+            voice=args.voice,
+            emo=args.emo,
+            alpha=args.alpha,
+            emo_text=args.emo_text,
+            max_tokens=args.max_tokens,
+            speed=request.speech_speed,
+            output_path=output_path,
+            need_timestamps=False,
+            max_char_len=args.max_char_len,
+            markup_version=args.markup_version,
+            leading_silence=0.0,
+            trailing_silence=0.0,
+            connect_candidates=args.connect_candidates,
+            connect_max_gap_ms=args.connect_max_gap_ms,
+            connect_aligner_model=args.connect_aligner_model,
+            connect_aligner_device=args.connect_aligner_device,
+            connect_aligner_revision=args.connect_aligner_revision,
+            connect_debug_dir=args.connect_debug_dir,
+            connect_processing=args.connect_processing,
+            connect_max_shorten_ms=args.connect_max_shorten_ms,
+            connect_debug_protected_paths=[
+                args.output,
+                args.srt,
+                args.json_subtitle,
+                args.source_audio,
+                args.source_subtitle,
+                args.voice,
+                args.emo,
+            ],
+            connect_debug_output_path=args.output,
+            connect_debug_subdirectory=(
+                f"replacement_{replacement_counter['value']:03d}"
+            ),
+        )
+
+    def clean_replacement_subtitle(text: str) -> str:
+        """Remove synthesis markup from replacement subtitle text."""
+        actions = parse_text_actions(text, markup_version=args.markup_version)
+        return "".join(
+            clean_text_for_subtitles(
+                value,
+                markup_version=args.markup_version,
+            )
+            for action_type, value in actions
+            if action_type == "text"
+        )
+
+    need_timestamps = bool(args.srt or args.json_subtitle)
+    whisperx_aligner = (
+        WhisperXAligner(
+            language=args.whisperx_language,
+            device=args.whisperx_device,
+            model_name=args.whisperx_model,
+        )
+        if need_timestamps
+        else None
+    )
+
+    def regeneration_alignment_resolver(
+        segment_path: str,
+        text: str,
+        sentence_texts: Sequence[str],
+        generated_samples: int,
+        sample_rate: int,
+    ) -> list[SentenceTiming]:
+        """Resolve replacement sentence boundaries through WhisperX."""
+        if whisperx_aligner is None:
+            raise RuntimeError("WhisperX aligner is unavailable.")
+        characters = whisperx_aligner.align(
+            segment_path,
+            text,
+            0.0,
+            generated_samples / sample_rate,
+        )
+        boundaries = build_sentence_boundaries(sentence_texts, characters)
+        return [
+            SentenceTiming(
+                round(start * sample_rate),
+                round(end * sample_rate),
+            )
+            for start, end in boundaries
+        ]
+
+    result = regenerate_audio_segments(
+        options=regeneration_options,
+        requests=replacement_requests,
+        segment_generator=generate_replacement_segment,
+        subtitle_cleaner=clean_replacement_subtitle,
+        alignment_resolver=(
+            regeneration_alignment_resolver
+            if whisperx_aligner is not None
+            else None
+        ),
+    )
+    print(f"\n>> Success! Audio saved to: {result.output_audio}")
+    if result.output_srt:
+        print(f">> SRT subtitle saved to: {result.output_srt}")
+    if result.output_json:
+        print(f">> JSON subtitle saved to: {result.output_json}")
+    print(f">> Total duration: {result.total_seconds:.3f}s")
+    print(f">> Subtitle count: {result.subtitle_count}")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run CLI inference after strict runtime configuration preloading."""
     config = preload_runtime_config(argv)
@@ -1037,11 +1532,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             output_srt=args.srt,
             output_json=args.json_subtitle,
         )
-        replacement_requests = (
+        if mode == "regeneration":
             parse_replacements(args.regenerate_segments)
-            if mode == "regeneration"
-            else []
-        )
         requested_debug_segments_dir = resolve_debug_segments_dir(
             args.output, args.debug_segments_dir
         )
@@ -1095,234 +1587,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             use_torch_compile=args.compile
         )
 
-        print(f">> Starting {'segment regeneration' if mode == 'regeneration' else 'synthesis'}...")
-        if mode == "synthesis":
-            print(f"   Text: {args.text}")
-        else:
-            print(f"   Source Audio: {args.source_audio}")
-            print(f"   Source Subtitle: {args.source_subtitle}")
-            print(f"   Replacement Count: {len(replacement_requests)}")
-        print(f"   Speaker Voice: {args.voice}")
-        if args.emo:
-            print(f"   Emotion Voice: {args.emo} (Alpha: {args.alpha})")
-        if args.emo_text:
-            print(f"   Emotion Mode: Auto (Guided by text)")
-
         if mode == "regeneration":
-            if regeneration_options is None:
-                raise RuntimeError("Regeneration options were not initialized.")
-
-            def generate_replacement_segment(
-                request: ReplacementRequest, output_path: str
-            ) -> None:
-                """Synthesize one replacement segment with current CLI options."""
-                replacement_counter["value"] += 1
-                
-                text_to_synthesize = "".join(request.text) if isinstance(request.text, list) else request.text
-                replacement_actions = parse_text_actions(
-                    text_to_synthesize, markup_version=args.markup_version
-                )
-                concatenate_audio_actions(
-                    actions=replacement_actions,
-                    tts=tts,
-                    voice=args.voice,
-                    emo=args.emo,
-                    alpha=args.alpha,
-                    emo_text=args.emo_text,
-                    max_tokens=args.max_tokens,
-                    speed=request.speech_speed,
-                    output_path=output_path,
-                    need_timestamps=False,
-                    max_char_len=args.max_char_len,
-                    markup_version=args.markup_version,
-                    leading_silence=0.0,
-                    trailing_silence=0.0,
-                    connect_candidates=args.connect_candidates,
-                    connect_max_gap_ms=args.connect_max_gap_ms,
-                    connect_aligner_model=args.connect_aligner_model,
-                    connect_aligner_device=args.connect_aligner_device,
-                    connect_aligner_revision=args.connect_aligner_revision,
-                    connect_debug_dir=args.connect_debug_dir,
-                    connect_processing=args.connect_processing,
-                    connect_max_shorten_ms=args.connect_max_shorten_ms,
-                    connect_debug_protected_paths=[
-                        args.output,
-                        args.srt,
-                        args.json_subtitle,
-                        args.source_audio,
-                        args.source_subtitle,
-                        args.voice,
-                        args.emo,
-                    ],
-                    connect_debug_output_path=args.output,
-                    connect_debug_subdirectory=(
-                        f"replacement_{replacement_counter['value']:03d}"
-                    ),
-                )
-
-            def clean_replacement_subtitle(text: str) -> str:
-                """Remove synthesis markup from replacement subtitle text."""
-                actions = parse_text_actions(text, markup_version=args.markup_version)
-                return "".join(
-                    clean_text_for_subtitles(
-                        value, markup_version=args.markup_version
-                    )
-                    for action_type, value in actions
-                    if action_type == "text"
-                )
-
-            replacement_counter = {"value": 0}
-            need_timestamps = bool(args.srt or args.json_subtitle)
-            whisperx_aligner = (
-                WhisperXAligner(
-                    language=args.whisperx_language,
-                    device=args.whisperx_device,
-                    model_name=args.whisperx_model,
-                )
-                if need_timestamps
-                else None
-            )
-
-            def regeneration_alignment_resolver(
-                segment_path: str,
-                text: str,
-                sentence_texts: Sequence[str],
-                generated_samples: int,
-                sample_rate: int,
-            ) -> list[SentenceTiming]:
-                if whisperx_aligner is None:
-                    raise RuntimeError("WhisperX aligner is unavailable.")
-                group_start = 0.0
-                group_end = generated_samples / sample_rate
-                characters = whisperx_aligner.align(
-                    segment_path,
-                    text,
-                    group_start,
-                    group_end,
-                )
-                boundaries = build_sentence_boundaries(
-                    sentence_texts,
-                    characters,
-                )
-                return [
-                    SentenceTiming(
-                        round(start * sample_rate),
-                        round(end * sample_rate),
-                    )
-                    for start, end in boundaries
-                ]
-
-            result = regenerate_audio_segments(
-                options=regeneration_options,
-                requests=replacement_requests,
-                segment_generator=generate_replacement_segment,
-                subtitle_cleaner=clean_replacement_subtitle,
-                alignment_resolver=(
-                    regeneration_alignment_resolver if whisperx_aligner is not None else None
-                ),
-            )
-            print(f"\n>> Success! Audio saved to: {result.output_audio}")
-            if result.output_srt:
-                print(f">> SRT subtitle saved to: {result.output_srt}")
-            if result.output_json:
-                print(f">> JSON subtitle saved to: {result.output_json}")
-            print(f">> Total duration: {result.total_seconds:.3f}s")
-            print(f">> Subtitle count: {result.subtitle_count}")
-            return
-
-        need_timestamps = bool(args.srt or args.json_subtitle)
-        whisperx_aligner = (
-            WhisperXAligner(
-                language=args.whisperx_language,
-                device=args.whisperx_device,
-                model_name=args.whisperx_model,
-            )
-            if need_timestamps
-            else None
-        )
-
-        # Parse text actions for pauses and pronunciation markup
-        actions = parse_text_actions(args.text, markup_version=args.markup_version)
-        print(f">> Parsed actions: {actions}")
-
-        # Execute inference and audio concatenation
-        timestamps = concatenate_audio_actions(
-            actions=actions,
-            tts=tts,
-            voice=args.voice,
-            emo=args.emo,
-            alpha=args.alpha,
-            emo_text=args.emo_text,
-            max_tokens=args.max_tokens,
-            speed=args.speed,
-            output_path=args.output,
-            need_timestamps=need_timestamps,
-            max_char_len=args.max_char_len,
-            markup_version=args.markup_version,
-            leading_silence=args.leading_silence,
-            trailing_silence=args.trailing_silence,
-            connect_candidates=args.connect_candidates,
-            connect_max_gap_ms=args.connect_max_gap_ms,
-            connect_aligner_model=args.connect_aligner_model,
-            connect_aligner_device=args.connect_aligner_device,
-            connect_aligner_revision=args.connect_aligner_revision,
-            connect_debug_dir=args.connect_debug_dir,
-            connect_processing=args.connect_processing,
-            connect_max_shorten_ms=args.connect_max_shorten_ms,
-            whisperx_aligner=whisperx_aligner,
-            connect_debug_protected_paths=[
-                args.output,
-                args.srt,
-                args.json_subtitle,
-                args.source_audio,
-                args.source_subtitle,
-                args.voice,
-                args.emo,
-            ],
-        )
-
-        print(f"\n>> Success! Audio saved to: {args.output}")
-
-        if need_timestamps and timestamps:
-            print("\n>> Generated Subtitles:")
-            for ts in timestamps:
-                print(f"   [{ts['start']:.3f}s -> {ts['end']:.3f}s] {ts['text']}")
-
-            if args.srt:
-                srt_content = generate_srt(timestamps)
-                # Ensure parent directories exist
-                if os.path.dirname(args.srt) != "":
-                    os.makedirs(os.path.dirname(args.srt), exist_ok=True)
-                with open(args.srt, "w", encoding="utf-8") as f:
-                    f.write(srt_content)
-                print(f">> SRT subtitle saved to: {args.srt}")
-
-            if args.json_subtitle:
-                import json
-                
-                # Fetch audio metadata using torchaudio, fallback to estimates if it fails
-                try:
-                    import torchaudio
-                    info = torchaudio.info(args.output)
-                    sample_rate = info.sample_rate
-                    total_seconds = round(info.num_frames / info.sample_rate, 2)
-                except Exception:
-                    sample_rate = 22050
-                    total_seconds = round(timestamps[-1]["end"], 2) if timestamps else 0.0
-
-                json_data = {
-                    "audio_file": os.path.basename(args.output),
-                    "sample_rate": sample_rate,
-                    "total_seconds": total_seconds,
-                    "sentences": timestamps
-                }
-
-                # Ensure parent directories exist
-                if os.path.dirname(args.json_subtitle) != "":
-                    os.makedirs(os.path.dirname(args.json_subtitle), exist_ok=True)
-                with open(args.json_subtitle, "w", encoding="utf-8") as f:
-                    json.dump(json_data, f, ensure_ascii=False, indent=2)
-                print(f">> JSON subtitle saved to: {args.json_subtitle}")
+            run_regeneration_mode(args, tts, config)
+        else:
+            run_synthesis_mode(args, tts, config)
 
     except Exception as e:
         print(f"\n>> Error during inference: {e}")
