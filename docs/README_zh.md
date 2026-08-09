@@ -328,6 +328,43 @@ tts.infer(voice, text, 'gen.wav')
 
 详细信息见 [README_INDEXTTS_1_5](archive/README_INDEXTTS_1_5.md)，或访问 <a href="https://github.com/index-tts/index-tts/tree/v1.5.0">index-tts:v1.5.0</a>。
 
+## CLI 运行时配置
+
+`cli_v2.py` 会在导入模型前加载严格的本地运行时配置。使用 `--runtime_config <路径>` 可指定 YAML；未传时默认读取仓库内的 `configs/runtime.yaml`。
+
+完整 YAML 结构如下，根节点和每个分区都拒绝未知或缺失字段：
+
+```yaml
+huggingface:
+  cache_dir: ../checkpoints/hf_cache
+  offline: true
+
+whisperx:
+  model_dir: ../checkpoints/whisperx/zh
+  language: zh
+  device: cuda
+
+funasr:
+  model: fa-zh
+  model_revision: v2.0.4
+  device: cpu
+```
+
+`huggingface.cache_dir` 和 `whisperx.model_dir` 的相对路径都相对于 YAML 文件所在目录解析，与启动命令的当前目录无关。`huggingface.offline` 必须为 `true`；启动时会设置 Hugging Face、Transformers 和 Datasets 的离线变量，模型加载也使用本地文件模式。所需文件不存在或缓存不完整时，程序会直接给出人工下载提示，不会在运行期联网补齐；请先把提示中的模型文件下载到配置的本地目录或缓存后重试。
+
+以下对齐参数遵循 **CLI 显式参数 > 环境变量 > YAML** 的优先级：
+
+| CLI 参数 | 环境变量 | YAML 字段 |
+|---|---|---|
+| `--whisperx_model` | `WHISPERX_MODEL` | `whisperx.model_dir` |
+| `--whisperx_language` | `WHISPERX_LANGUAGE` | `whisperx.language` |
+| `--whisperx_device` | `WHISPERX_DEVICE` | `whisperx.device` |
+| `--connect_aligner_model` | `CONNECT_ALIGNER_MODEL` | `funasr.model` |
+| `--connect_aligner_revision` | `CONNECT_ALIGNER_REVISION` | `funasr.model_revision` |
+| `--connect_aligner_device` | `CONNECT_ALIGNER_DEVICE` | `funasr.device` |
+
+FunASR 的 `model_revision` 会原样传入时间戳模型初始化，用于固定模型版本。`disable_update=True` 只禁止自动更新，不代表模型 ID 一定不会触发首次下载；需要严格离线部署时，应预先下载对应 revision，并把 `funasr.model` 配成该本地目录。
+
 ## CLI 局部重新生成音频片段
 
 当现有 MP3 中只有少量语句需要返工时，可以输入原 MP3、原字幕和多个“开始时间、结束时间、新讲稿、片段语速”，仅重新生成指定片段。新片段采用模型实际生成时长，不强制匹配原区间；后续音频与字幕会根据累计时长差自动前移或后移。
@@ -336,6 +373,7 @@ tts.infer(voice, text, 'gen.wav')
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-08-10 | 增加严格本地运行时 YAML，记录 CLI、环境变量与 YAML 的覆盖顺序，并将 FunASR revision 纳入配置。 |
 | 2026-08-08 | 拆分边界静音控制，移除 `--boundary_silence` 并不做向下兼容；改用 `--leading_silence`（开篇静音，默认 300 毫秒）与 `--trailing_silence`（结尾静音，默认 300 毫秒）分别控制音频首尾静音时长。同时支持 `--subtitle_offset` 毫秒级字幕时间偏移校准。 |
 | 2026-08-02 | `connect` 默认增加保守波形处理：三个候选分别只在标签内部已对齐的连续低能量区缩短停顿，处理版重新对齐并复检；不安全时回退原版，最终字幕按选中波形的实际采样数计时。 |
 | 2026-08-02 | 修正 `connect` 合格策略：`fa-zh` token 间隔默认只用于候选相对排序，不再用未经标定的 `80ms` 绝对值误杀全部候选；显式传入 `--connect_max_gap_ms` 时才启用硬 SLA。 |
@@ -377,9 +415,10 @@ uv run python cli_v2.py \
 - `--max_char_len`：只控制生成前字幕语义单元的最大显示长度；所有单元在一次 IndexTTS 任务中作为强制 segments 生成，字幕使用模型返回的真实 segment 时间戳，不参与生成后时间拆分。
 - `--connect_candidates`：每个含 `connect` 的强制 segment 生成的候选数量，范围 `1` 至 `5`，默认 `3`；无 `connect` 时仍只生成一次。
 - `--connect_max_gap_ms`：可选的标签内部最大感知字间停顿硬 SLA。默认不设置，仅按整段 `--speed` 或当前替换片段的 `speechSpeed` 折算结果对候选排序；只有业务已用真实样本标定阈值时才建议传入。
-- `--connect_aligner_model`：FunASR 时间戳模型，默认 `fa-zh`，生产环境可传预下载的本地模型目录。
-- `--connect_aligner_device`：首版只支持 `cpu`，避免与 IndexTTS 争用 GPU。
-- `--connect_debug_dir`：默认 `<输出文件名>_connect_debug/`；保存每个候选 WAV、对齐 JSON 和最终 `selection.json`。局部替换时按 `replacement_XXX/action_XXX/segment_XXX/` 隔离。
+- `--connect_aligner_model`：FunASR 时间戳模型，默认读取环境变量或 YAML，生产环境可传预下载的本地模型目录。
+- `--connect_aligner_revision`：FunASR 模型 revision，默认读取环境变量或 YAML，用于固定本地缓存版本。
+- `--connect_aligner_device`：默认读取环境变量或 YAML；首版只支持 `cpu`，避免与 IndexTTS 争用 GPU。
+- `--connect_debug_dir`：含 `connect` 标记时默认使用 `<输出文件名>_connect_debug/`，保存每个候选 WAV、对齐 JSON 和最终 `selection.json`；局部替换时按 `replacement_XXX/action_XXX/segment_XXX/` 隔离。输入不含 `connect` 标记时不会创建、清空或写入该目录，即使显式传入路径也保持原样。
 - `--connect_processing`：默认 `conservative`，对三个候选分别执行受保护的低能量停顿缩短；设为 `off` 时保留 Best-of-3 候选择优，但完全不编辑波形。
 - `--connect_max_shorten_ms`：单个 `connect` 字符边界最多缩短的总毫秒数，默认 `120`。这是上限，不承诺一定删除；未找到足够长的安全低能量区时保持原波形。
 

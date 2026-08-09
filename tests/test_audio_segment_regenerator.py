@@ -9,7 +9,6 @@ from audio_segment_regenerator import (
     RegenerationOptions,
     ReplacementRequest,
     SubtitleItem,
-    _save_debug_segment,
     build_weighted_sentence_timings,
     SentenceTiming,
     load_subtitles,
@@ -341,6 +340,91 @@ class AudioRegenerationTests(unittest.TestCase):
     def cleaner(text: str) -> str:
         """Return replacement display text unchanged for orchestration tests."""
         return text
+
+    def test_regenerate_preserves_nested_group_splice_and_fallback_contract(self) -> None:
+        """Characterize nested generation, retained pieces, fallback, and publication."""
+        import torch
+        import torchaudio
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_audio = Path(temp_dir) / "source.mp3"
+            source_subtitle = Path(temp_dir) / "source.srt"
+            output_audio = Path(temp_dir) / "output.mp3"
+            output_json = Path(temp_dir) / "output.json"
+            debug_dir = Path(temp_dir) / "debug"
+            torchaudio.save(str(source_audio), torch.zeros(1, 16000 * 5), 16000)
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n保留开头。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧一。\n\n"
+                "3\n00:00:02,000 --> 00:00:03,000\n旧二。\n\n"
+                "4\n00:00:03,000 --> 00:00:05,000\n保留结尾。\n",
+                encoding="utf-8",
+            )
+            nested_text = ["新一，", "新二。"]
+            generated_requests: list[ReplacementRequest] = []
+
+            def fake_generator(
+                request: ReplacementRequest, output_path: str
+            ) -> None:
+                """Write one exact three-second clip without boundary padding."""
+                generated_requests.append(request)
+                torchaudio.save(
+                    output_path,
+                    torch.ones(1, 16000 * 3, dtype=torch.float32) * 0.01,
+                    16000,
+                )
+
+            def failing_resolver(
+                text: str,
+                sentence_texts: list[str] | tuple[str, ...],
+                generated_samples: int,
+                sample_rate: int,
+            ) -> list[SentenceTiming]:
+                """Force the weighted fallback used when WhisperX cannot align."""
+                del text, sentence_texts, generated_samples, sample_rate
+                raise RuntimeError("synthetic alignment failure")
+
+            result = regenerate_audio_segments(
+                options=RegenerationOptions(
+                    source_audio=str(source_audio),
+                    source_subtitle=str(source_subtitle),
+                    output_audio=str(output_audio),
+                    output_srt=None,
+                    output_json=str(output_json),
+                    debug_segments_dir=str(debug_dir),
+                ),
+                requests=[ReplacementRequest(1.0, 3.0, nested_text, 1.0)],
+                segment_generator=fake_generator,
+                subtitle_cleaner=self.cleaner,
+                alignment_resolver=failing_resolver,
+            )
+
+            payload = json.loads(output_json.read_text(encoding="utf-8"))
+            manifest = json.loads(
+                (debug_dir / "splice_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                [nested_text],
+                [request.text for request in generated_requests],
+            )
+            self.assertEqual(
+                ["source", "replacement", "source"],
+                [item["kind"] for item in manifest],
+            )
+            self.assertEqual(3.0, manifest[1]["duration"])
+            self.assertEqual(
+                "pronunciation_weight_fallback",
+                payload["regeneration_groups"][0]["timing_method"],
+            )
+            self.assertEqual(
+                15520,
+                payload["regeneration_groups"][0]["delta_samples"],
+            )
+            self.assertEqual("保留开头。", payload["sentences"][0]["text"])
+            self.assertEqual("保留结尾。", payload["sentences"][-1]["text"])
+            self.assertAlmostEqual(3.97, payload["sentences"][-1]["start"], places=3)
+            self.assertTrue(output_audio.is_file())
+            self.assertAlmostEqual(5.97, result.total_seconds, delta=0.02)
 
     def test_regenerate_splices_clip_and_writes_matching_subtitles(self) -> None:
         """Replace one second with two seconds and shift the following subtitle."""

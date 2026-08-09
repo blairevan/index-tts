@@ -72,6 +72,26 @@ class RegenerationResult:
 
 
 @dataclass(frozen=True)
+class GeneratedReplacementSet:
+    """Hold normalized replacement waveforms and their display sentences."""
+
+    waveforms: tuple[torch.Tensor, ...]
+    sentence_texts: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True)
+class SpliceAssembly:
+    """Hold the final waveform and sample-level splice bookkeeping."""
+
+    final_waveform: torch.Tensor
+    pieces: tuple[torch.Tensor, ...]
+    piece_metadata: tuple[dict[str, object], ...]
+    replacement_piece_indexes: tuple[int, ...]
+    overlaps: tuple[int, ...]
+    piece_starts: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class SentenceTiming:
     """Represent one sentence boundary on a generated waveform sample axis."""
 
@@ -609,6 +629,258 @@ def resolve_cli_mode(
     return "synthesis"
 
 
+def _generate_replacement_waveforms(
+    options: RegenerationOptions,
+    requests: Sequence[ReplacementRequest],
+    subtitles: Sequence[SubtitleItem],
+    segment_generator: SegmentGenerator,
+    subtitle_cleaner: SubtitleCleaner,
+    source_sample_rate: int,
+    target_channels: int,
+    temp_dir: str,
+) -> GeneratedReplacementSet:
+    """Generate, debug-copy, normalize, and label every replacement clip."""
+    import torchaudio
+
+    generated_waveforms: list[torch.Tensor] = []
+    group_sentence_texts: list[tuple[str, ...]] = []
+    for index, request in enumerate(requests, 1):
+        segment_path = os.path.join(temp_dir, f"replacement_{index}.wav")
+        segment_generator(request, segment_path)
+        _save_debug_segment(options, index, request, segment_path)
+        generated_waveform, generated_sample_rate = torchaudio.load(segment_path)
+        normalized = _normalize_generated_waveform(
+            generated_waveform,
+            generated_sample_rate,
+            source_sample_rate,
+            target_channels,
+        )
+        generated_waveforms.append(normalized)
+        if isinstance(request.text, list):
+            cleaned_text = [subtitle_cleaner(text).strip() for text in request.text]
+        else:
+            cleaned_text = subtitle_cleaner(request.text).strip()
+            if not cleaned_text:
+                raise ValueError(f"Replacement #{index} has empty display text.")
+        covered_count = len(_find_covered_subtitle_indexes(subtitles, request))
+        group_sentence_texts.append(
+            tuple(_split_sentence_text(cleaned_text, covered_count))
+        )
+    return GeneratedReplacementSet(
+        waveforms=tuple(generated_waveforms),
+        sentence_texts=tuple(group_sentence_texts),
+    )
+
+
+def _build_splice_assembly(
+    source_waveform: torch.Tensor,
+    source_sample_rate: int,
+    requests: Sequence[ReplacementRequest],
+    generated: GeneratedReplacementSet,
+) -> SpliceAssembly:
+    """Build retained and replacement pieces with exact overlap bookkeeping."""
+    pieces: list[torch.Tensor] = []
+    piece_metadata: list[dict[str, object]] = []
+    replacement_piece_indexes: list[int] = []
+    source_cursor = 0
+    for request_index, (request, generated_waveform) in enumerate(
+        zip(requests, generated.waveforms)
+    ):
+        start_sample = round(request.start * source_sample_rate)
+        end_sample = round(request.end * source_sample_rate)
+        retained = source_waveform[:, source_cursor:start_sample]
+        if retained.shape[-1] > 0:
+            pieces.append(retained)
+            piece_metadata.append(
+                {
+                    "kind": "source",
+                    "sourceStart": source_cursor / source_sample_rate,
+                    "sourceEnd": start_sample / source_sample_rate,
+                }
+            )
+        pieces.append(generated_waveform)
+        replacement_piece_indexes.append(len(pieces) - 1)
+        piece_metadata.append(
+            {
+                "kind": "replacement",
+                "replacementIndex": request_index + 1,
+                "sourceStart": request.start,
+                "sourceEnd": request.end,
+                "text": request.text,
+                "speechSpeed": request.speech_speed,
+            }
+        )
+        source_cursor = end_sample
+    trailing_piece = source_waveform[:, source_cursor:]
+    if trailing_piece.shape[-1] > 0:
+        pieces.append(trailing_piece)
+        piece_metadata.append(
+            {
+                "kind": "source",
+                "sourceStart": source_cursor / source_sample_rate,
+                "sourceEnd": source_waveform.shape[-1] / source_sample_rate,
+            }
+        )
+    target_overlap = round(OVERLAP_DURATION_SECONDS * source_sample_rate)
+    overlaps = _choose_overlap_lengths(
+        [piece.shape[-1] for piece in pieces], target_overlap
+    )
+    piece_starts: list[int] = []
+    output_samples = 0
+    for index, piece in enumerate(pieces):
+        left_overlap = overlaps[index - 1] if index > 0 else 0
+        piece_starts.append(output_samples - left_overlap)
+        output_samples += piece.shape[-1] - left_overlap
+    final_waveform = pieces[0]
+    for index in range(1, len(pieces)):
+        final_waveform = _overlap_add(
+            final_waveform,
+            pieces[index],
+            overlaps[index - 1],
+        )
+    return SpliceAssembly(
+        final_waveform=final_waveform,
+        pieces=tuple(pieces),
+        piece_metadata=tuple(piece_metadata),
+        replacement_piece_indexes=tuple(replacement_piece_indexes),
+        overlaps=tuple(overlaps),
+        piece_starts=tuple(piece_starts),
+    )
+
+
+def _rebuild_regeneration_subtitles(
+    subtitles: Sequence[SubtitleItem],
+    requests: Sequence[ReplacementRequest],
+    generated: GeneratedReplacementSet,
+    assembly: SpliceAssembly,
+    source_sample_rate: int,
+    alignment_resolver: AlignmentResolver | None,
+) -> tuple[list[SubtitleItem], list[dict[str, object]]]:
+    """Rebuild subtitle timings and per-group metadata on the output sample axis."""
+    rebuilt_subtitles: list[SubtitleItem] = []
+    subtitle_index = 0
+    cumulative_delta_samples = 0
+    group_metadata: list[dict[str, object]] = []
+    for group_index, (request, generated_waveform, piece_index) in enumerate(
+        zip(
+            requests,
+            generated.waveforms,
+            assembly.replacement_piece_indexes,
+        )
+    ):
+        covered_indexes = _find_covered_subtitle_indexes(subtitles, request)
+        if not covered_indexes:
+            raise ValueError("Replacement group does not cover source subtitles.")
+        while subtitle_index < covered_indexes[0]:
+            item = subtitles[subtitle_index]
+            offset = cumulative_delta_samples / source_sample_rate
+            rebuilt_subtitles.append(_shift_subtitle(item, offset))
+            subtitle_index += 1
+
+        left_overlap = assembly.overlaps[piece_index - 1] if piece_index > 0 else 0
+        right_overlap = (
+            assembly.overlaps[piece_index]
+            if piece_index < len(assembly.overlaps)
+            else 0
+        )
+        generated_samples = generated_waveform.shape[-1]
+        sentence_texts = generated.sentence_texts[group_index]
+        timings: Sequence[SentenceTiming]
+        timing_method = "pronunciation_weight_fallback"
+        if alignment_resolver is not None and len(sentence_texts) > 1:
+            try:
+                candidate_timings = alignment_resolver(
+                    request.text,
+                    sentence_texts,
+                    generated_samples,
+                    source_sample_rate,
+                )
+                _validate_sentence_timings(candidate_timings, generated_samples)
+                if len(candidate_timings) != len(sentence_texts):
+                    raise ValueError(
+                        "Alignment sentence count does not match source subtitles."
+                    )
+                timings = candidate_timings
+                timing_method = "whisperx_alignment"
+            except Exception:
+                timings = build_weighted_sentence_timings(
+                    sentence_texts,
+                    generated_samples,
+                    left_overlap,
+                    right_overlap,
+                )
+        elif len(sentence_texts) == 1:
+            timings = [SentenceTiming(left_overlap, generated_samples - right_overlap)]
+            timing_method = "single_sentence_duration"
+        else:
+            timings = build_weighted_sentence_timings(
+                sentence_texts,
+                generated_samples,
+                left_overlap,
+                right_overlap,
+            )
+        if timing_method == "whisperx_alignment":
+            timings = _clip_sentence_timings(
+                timings,
+                left_overlap,
+                generated_samples - right_overlap,
+            )
+        output_origin = assembly.piece_starts[piece_index]
+        for item_index, timing, sentence_text in zip(
+            covered_indexes,
+            timings,
+            sentence_texts,
+        ):
+            rebuilt_subtitles.append(
+                SubtitleItem(
+                    start=round(
+                        (output_origin + timing.start_sample) / source_sample_rate,
+                        3,
+                    ),
+                    end=round(
+                        (output_origin + timing.end_sample) / source_sample_rate,
+                        3,
+                    ),
+                    text=sentence_text,
+                )
+            )
+        subtitle_index = covered_indexes[-1] + 1
+        group_delta_samples = (
+            generated_samples
+            - (
+                round(request.end * source_sample_rate)
+                - round(request.start * source_sample_rate)
+            )
+            - left_overlap
+            - right_overlap
+        )
+        cumulative_delta_samples += group_delta_samples
+        group_metadata.append(
+            {
+                "sentence_ids": [index + 1 for index in covered_indexes],
+                "timing_method": timing_method,
+                "generated_samples": generated_samples,
+                "left_overlap_samples": left_overlap,
+                "right_overlap_samples": right_overlap,
+                "delta_samples": group_delta_samples,
+            }
+        )
+    while subtitle_index < len(subtitles):
+        rebuilt_subtitles.append(
+            _shift_subtitle(
+                subtitles[subtitle_index],
+                cumulative_delta_samples / source_sample_rate,
+            )
+        )
+        subtitle_index += 1
+    _validate_rebuilt_subtitle_timeline(
+        rebuilt_subtitles,
+        assembly.final_waveform.shape[-1],
+        source_sample_rate,
+    )
+    return rebuilt_subtitles, group_metadata
+
+
 def regenerate_audio_segments(
     options: RegenerationOptions,
     requests: Sequence[ReplacementRequest],
@@ -620,7 +892,6 @@ def regenerate_audio_segments(
     validate_regeneration_paths(options)
     subtitles = load_subtitles(options.source_subtitle)
 
-    import torch
     import torchaudio
 
     source_waveform, source_sample_rate = torchaudio.load(options.source_audio)
@@ -629,182 +900,41 @@ def regenerate_audio_segments(
     source_duration = source_waveform.shape[-1] / source_sample_rate
     validate_regeneration_inputs(subtitles, requests, source_duration)
 
-    generated_waveforms: list[torch.Tensor] = []
-    group_sentence_texts: list[list[str]] = []
     with tempfile.TemporaryDirectory(prefix="indextts-regenerate-") as temp_dir:
-        for index, request in enumerate(requests, 1):
-            segment_path = os.path.join(temp_dir, f"replacement_{index}.wav")
-            segment_generator(request, segment_path)
-            _save_debug_segment(options, index, request, segment_path)
-            generated_waveform, generated_sample_rate = torchaudio.load(segment_path)
-            normalized = _normalize_generated_waveform(
-                generated_waveform,
-                generated_sample_rate,
-                source_sample_rate,
-                source_waveform.shape[0],
-            )
-            generated_waveforms.append(normalized)
-            if isinstance(request.text, list):
-                cleaned_text = [subtitle_cleaner(t).strip() for t in request.text]
-            else:
-                cleaned_text = subtitle_cleaner(request.text).strip()
-                if not cleaned_text:
-                    raise ValueError(f"Replacement #{index} has empty display text.")
-            covered_count = len(_find_covered_subtitle_indexes(subtitles, request))
-            sentence_texts = _split_sentence_text(cleaned_text, covered_count)
-            group_sentence_texts.append(sentence_texts)
-
-        pieces: list[torch.Tensor] = []
-        piece_metadata: list[dict[str, object]] = []
-        replacement_piece_indexes: list[int] = []
-        source_cursor = 0
-        for request_index, (request, generated_waveform) in enumerate(zip(requests, generated_waveforms)):
-            start_sample = round(request.start * source_sample_rate)
-            end_sample = round(request.end * source_sample_rate)
-            retained = source_waveform[:, source_cursor:start_sample]
-            if retained.shape[-1] > 0:
-                pieces.append(retained)
-                piece_metadata.append(
-                    {
-                        "kind": "source",
-                        "sourceStart": source_cursor / source_sample_rate,
-                        "sourceEnd": start_sample / source_sample_rate,
-                    }
-                )
-            pieces.append(generated_waveform)
-            replacement_piece_indexes.append(len(pieces) - 1)
-            piece_metadata.append(
-                {
-                    "kind": "replacement",
-                    "replacementIndex": request_index + 1,
-                    "sourceStart": request.start,
-                    "sourceEnd": request.end,
-                    "text": request.text,
-                    "speechSpeed": request.speech_speed,
-                }
-            )
-            source_cursor = end_sample
-        trailing_piece = source_waveform[:, source_cursor:]
-        if trailing_piece.shape[-1] > 0:
-            pieces.append(trailing_piece)
-            piece_metadata.append(
-                {
-                    "kind": "source",
-                    "sourceStart": source_cursor / source_sample_rate,
-                    "sourceEnd": source_waveform.shape[-1] / source_sample_rate,
-                }
-            )
-        target_overlap = round(OVERLAP_DURATION_SECONDS * source_sample_rate)
-        overlaps = _choose_overlap_lengths(
-            [piece.shape[-1] for piece in pieces], target_overlap
+        generated = _generate_replacement_waveforms(
+            options,
+            requests,
+            subtitles,
+            segment_generator,
+            subtitle_cleaner,
+            source_sample_rate,
+            source_waveform.shape[0],
+            temp_dir,
         )
-        piece_starts: list[int] = []
-        output_samples = 0
-        for index, piece in enumerate(pieces):
-            left_overlap = overlaps[index - 1] if index > 0 else 0
-            piece_starts.append(output_samples - left_overlap)
-            output_samples += piece.shape[-1] - left_overlap
-        final_waveform = pieces[0]
-        for index in range(1, len(pieces)):
-            final_waveform = _overlap_add(final_waveform, pieces[index], overlaps[index - 1])
-        _save_debug_splice_pieces(options, pieces, piece_metadata, source_sample_rate)
-
-        rebuilt_subtitles: list[SubtitleItem] = []
-        subtitle_index = 0
-        cumulative_delta_samples = 0
-        group_metadata: list[dict[str, object]] = []
-        for group_index, (request, generated_waveform, piece_index) in enumerate(
-            zip(requests, generated_waveforms, replacement_piece_indexes)
-        ):
-            covered_indexes = _find_covered_subtitle_indexes(subtitles, request)
-            if not covered_indexes:
-                raise ValueError("Replacement group does not cover source subtitles.")
-            while subtitle_index < covered_indexes[0]:
-                item = subtitles[subtitle_index]
-                offset = cumulative_delta_samples / source_sample_rate
-                rebuilt_subtitles.append(_shift_subtitle(item, offset))
-                subtitle_index += 1
-
-            left_overlap = overlaps[piece_index - 1] if piece_index > 0 else 0
-            right_overlap = overlaps[piece_index] if piece_index < len(overlaps) else 0
-            generated_samples = generated_waveform.shape[-1]
-            sentence_texts = group_sentence_texts[group_index]
-            timings: Sequence[SentenceTiming]
-            timing_method = "pronunciation_weight_fallback"
-            if alignment_resolver is not None and len(sentence_texts) > 1:
-                try:
-                    candidate_timings = alignment_resolver(
-                        request.text,
-                        sentence_texts,
-                        generated_samples,
-                        source_sample_rate,
-                    )
-                    _validate_sentence_timings(candidate_timings, generated_samples)
-                    if len(candidate_timings) != len(sentence_texts):
-                        raise ValueError("Alignment sentence count does not match source subtitles.")
-                    timings = candidate_timings
-                    timing_method = "whisperx_alignment"
-                except Exception:
-                    timings = build_weighted_sentence_timings(
-                        sentence_texts,
-                        generated_samples,
-                        left_overlap,
-                        right_overlap,
-                    )
-            elif len(sentence_texts) == 1:
-                timings = [SentenceTiming(left_overlap, generated_samples - right_overlap)]
-                timing_method = "single_sentence_duration"
-            else:
-                timings = build_weighted_sentence_timings(
-                    sentence_texts,
-                    generated_samples,
-                    left_overlap,
-                    right_overlap,
-                )
-            if timing_method == "whisperx_alignment":
-                timings = _clip_sentence_timings(timings, left_overlap, generated_samples - right_overlap)
-            output_origin = piece_starts[piece_index]
-            for item_index, timing, sentence_text in zip(
-                covered_indexes, timings, sentence_texts
-            ):
-                rebuilt_subtitles.append(
-                    SubtitleItem(
-                        start=round((output_origin + timing.start_sample) / source_sample_rate, 3),
-                        end=round((output_origin + timing.end_sample) / source_sample_rate, 3),
-                        text=sentence_text,
-                    )
-                )
-            subtitle_index = covered_indexes[-1] + 1
-            group_delta_samples = (
-                generated_samples
-                - (round(request.end * source_sample_rate) - round(request.start * source_sample_rate))
-                - left_overlap
-                - right_overlap
-            )
-            cumulative_delta_samples += group_delta_samples
-            group_metadata.append(
-                {
-                    "sentence_ids": [index + 1 for index in covered_indexes],
-                    "timing_method": timing_method,
-                    "generated_samples": generated_samples,
-                    "left_overlap_samples": left_overlap,
-                    "right_overlap_samples": right_overlap,
-                    "delta_samples": group_delta_samples,
-                }
-            )
-        while subtitle_index < len(subtitles):
-            rebuilt_subtitles.append(
-                _shift_subtitle(
-                    subtitles[subtitle_index],
-                    cumulative_delta_samples / source_sample_rate,
-                )
-            )
-            subtitle_index += 1
-        _validate_rebuilt_subtitle_timeline(rebuilt_subtitles, final_waveform.shape[-1], source_sample_rate)
+        assembly = _build_splice_assembly(
+            source_waveform,
+            source_sample_rate,
+            requests,
+            generated,
+        )
+        _save_debug_splice_pieces(
+            options,
+            assembly.pieces,
+            assembly.piece_metadata,
+            source_sample_rate,
+        )
+        rebuilt_subtitles, group_metadata = _rebuild_regeneration_subtitles(
+            subtitles,
+            requests,
+            generated,
+            assembly,
+            source_sample_rate,
+            alignment_resolver,
+        )
         temp_outputs = _write_temporary_outputs(
             temp_dir,
             options,
-            final_waveform,
+            assembly.final_waveform,
             source_sample_rate,
             rebuilt_subtitles,
         )
