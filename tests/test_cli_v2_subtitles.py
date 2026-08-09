@@ -1,5 +1,7 @@
 """Tests for normal synthesis subtitle timestamps."""
 
+import argparse
+import os
 import sys
 import tempfile
 import types
@@ -26,6 +28,114 @@ sys.modules.setdefault("audio_padding", audio_padding_stub)
 
 import cli_v2
 from whisperx_alignment import AlignedCharacter
+
+
+RUNTIME_CONFIG = """\
+huggingface:
+  cache_dir: ../models/hf_cache
+  offline: true
+
+whisperx:
+  model_dir: ../models/whisperx/zh
+  language: yue
+  device: cpu
+
+funasr:
+  model: local-fa-zh
+  model_revision: yaml-revision
+  device: cpu
+"""
+
+
+class CLIConfigurationTests(unittest.TestCase):
+    """Verify runtime configuration precedence in the CLI parser."""
+
+    def _write_runtime_config(self, directory: Path) -> Path:
+        """Write one CLI runtime configuration fixture."""
+        config_dir = directory / "configs"
+        config_dir.mkdir()
+        config_path = config_dir / "runtime.yaml"
+        config_path.write_text(RUNTIME_CONFIG, encoding="utf-8")
+        return config_path
+
+    def _load_parser(self, config_path: Path) -> argparse.ArgumentParser:
+        """Preload one fixture and construct its full CLI parser."""
+        self.assertTrue(callable(getattr(cli_v2, "preload_runtime_config", None)))
+        self.assertTrue(callable(getattr(cli_v2, "build_argument_parser", None)))
+        config = cli_v2.preload_runtime_config(
+            ["--runtime_config", str(config_path)]
+        )
+        return cli_v2.build_argument_parser(config)
+
+    def test_yaml_supplies_cli_defaults_and_resolves_relative_model_path(self) -> None:
+        """Use fully resolved YAML values when no higher-priority input exists."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_runtime_config(Path(temp_dir))
+            with patch.dict(os.environ, {}, clear=True):
+                parser = self._load_parser(config_path)
+                args = parser.parse_args(["--voice", "voice.wav"])
+
+        self.assertEqual(
+            str((config_path.parent / "../models/whisperx/zh").resolve()),
+            args.whisperx_model,
+        )
+        self.assertEqual("yue", args.whisperx_language)
+        self.assertEqual("cpu", args.whisperx_device)
+        self.assertEqual("local-fa-zh", args.connect_aligner_model)
+        self.assertEqual("cpu", args.connect_aligner_device)
+        self.assertEqual("yaml-revision", args.connect_aligner_revision)
+
+    def test_environment_overrides_yaml_whisperx_model(self) -> None:
+        """Prefer an existing WhisperX environment model over the YAML default."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_runtime_config(Path(temp_dir))
+            with patch.dict(
+                os.environ,
+                {"WHISPERX_MODEL": "/environment/whisperx"},
+                clear=True,
+            ):
+                parser = self._load_parser(config_path)
+                args = parser.parse_args(["--voice", "voice.wav"])
+
+        self.assertEqual("/environment/whisperx", args.whisperx_model)
+
+    def test_cli_whisperx_model_overrides_environment(self) -> None:
+        """Prefer an explicit CLI WhisperX model over the environment."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_runtime_config(Path(temp_dir))
+            with patch.dict(
+                os.environ,
+                {"WHISPERX_MODEL": "/environment/whisperx"},
+                clear=True,
+            ):
+                parser = self._load_parser(config_path)
+                args = parser.parse_args(
+                    [
+                        "--voice",
+                        "voice.wav",
+                        "--whisperx_model",
+                        "/cli/whisperx",
+                    ]
+                )
+
+        self.assertEqual("/cli/whisperx", args.whisperx_model)
+
+    def test_cli_connect_aligner_revision_overrides_yaml(self) -> None:
+        """Prefer an explicit connect aligner revision over the YAML default."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_runtime_config(Path(temp_dir))
+            with patch.dict(os.environ, {}, clear=True):
+                parser = self._load_parser(config_path)
+                args = parser.parse_args(
+                    [
+                        "--voice",
+                        "voice.wav",
+                        "--connect_aligner_revision",
+                        "custom-revision",
+                    ]
+                )
+
+        self.assertEqual("custom-revision", args.connect_aligner_revision)
 
 
 class PreSynthesisSubtitleTests(unittest.TestCase):

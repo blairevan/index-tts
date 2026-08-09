@@ -2,11 +2,16 @@
 
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from runtime_config import apply_offline_environment, load_runtime_config
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 VALID_CONFIG = """\
@@ -28,6 +33,24 @@ funasr:
 
 class RuntimeConfigTests(unittest.TestCase):
     """Verify strict runtime configuration loading."""
+
+    def test_importing_cli_does_not_import_indextts_runtime(self) -> None:
+        """Keep model libraries unloaded until YAML environment is applied."""
+        command = [
+            sys.executable,
+            "-c",
+            "import sys, cli_v2; print('indextts.infer_v2' in sys.modules)",
+        ]
+
+        result = subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        self.assertEqual("False", result.stdout.strip())
 
     def _write_config(self, directory: Path, content: str = VALID_CONFIG) -> Path:
         """Write one runtime configuration fixture and return its path."""

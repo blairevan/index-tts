@@ -1,8 +1,9 @@
-import os
 import argparse
 import math
+import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Sequence
 
 from audio_segment_regenerator import (
@@ -24,23 +25,17 @@ from connect_candidate_selector import (
 )
 from connect_markup import ForcedSegment, split_forced_segments
 from connect_waveform_processor import ConservativeProcessingOptions
+from runtime_config import (
+    RuntimeConfig,
+    apply_offline_environment,
+    load_runtime_config,
+)
 from whisperx_alignment import WhisperXAligner, build_sentence_boundaries
 
-DEFAULT_WHISPERX_MODEL = os.environ.get(
-    "WHISPERX_MODEL",
-    "/root/digital_human/whisperx/models/zh",
-)
-
-# 1. 导入 IndexTTS2 (这会触发原脚本中的缓存路径设置)
-from indextts.infer_v2 import IndexTTS2
-
 MAX_TEXT_TOKENS_PER_SEGMENT = 120
-
-# 2. 立即覆盖为系统默认路径，防止重复下载
-# 这将确保 CLI 使用与 WebUI 相同的 /root/.cache/huggingface 目录
-os.environ['HF_HUB_CACHE'] = '/root/.cache/huggingface/hub'
-if "HF_ENDPOINT" not in os.environ:
-    os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+DEFAULT_RUNTIME_CONFIG_PATH = (
+    Path(__file__).resolve().parent / "configs" / "runtime.yaml"
+)
 
 # 解决脚本在不同目录下运行时的模块导入问题
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -814,8 +809,29 @@ def change_audio_speed(audio_path, speed):
     torchaudio.save(audio_path, wav_stretched, sr)
 
 
-def main():
+def preload_runtime_config(argv: Sequence[str] | None) -> RuntimeConfig:
+    """Load runtime YAML and apply offline settings before model imports."""
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument(
+        "--runtime_config",
+        type=Path,
+        default=DEFAULT_RUNTIME_CONFIG_PATH,
+    )
+    pre_args, _ = pre_parser.parse_known_args(argv)
+    config = load_runtime_config(pre_args.runtime_config)
+    apply_offline_environment(config)
+    return config
+
+
+def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
+    """Build the complete CLI parser from YAML and environment defaults."""
     parser = argparse.ArgumentParser(description="IndexTTS2 CLI Inference Tool (V2)")
+    parser.add_argument(
+        "--runtime_config",
+        type=Path,
+        default=config.source_path,
+        help="Path to the strict local runtime YAML configuration",
+    )
     
     # Core arguments
     parser.add_argument("-t", "--text", type=str, default=None, help="Text to synthesize")
@@ -830,29 +846,48 @@ def main():
     parser.add_argument("--debug_segments_dir", type=str, default=None, help="Directory for generated replacement WAVs and metadata (default: output_stem_debug_segments)")
     parser.add_argument("--connect_candidates", type=int, default=3, help="Candidates generated for each connect segment (1-5)")
     parser.add_argument("--connect_max_gap_ms", type=float, default=None, help="Optional hard limit for the speed-adjusted internal connect gap in milliseconds")
-    parser.add_argument("--connect_aligner_model", type=str, default="fa-zh", help="FunASR timestamp model name or local path")
-    parser.add_argument("--connect_aligner_device", type=str, default="cpu", help="Connect aligner device; first release supports cpu only")
+    parser.add_argument(
+        "--connect_aligner_model",
+        type=str,
+        default=os.environ.get("CONNECT_ALIGNER_MODEL", config.funasr.model),
+        help="FunASR timestamp model name or local path",
+    )
+    parser.add_argument(
+        "--connect_aligner_device",
+        type=str,
+        default=os.environ.get("CONNECT_ALIGNER_DEVICE", config.funasr.device),
+        help="Connect aligner device; first release supports cpu only",
+    )
+    parser.add_argument(
+        "--connect_aligner_revision",
+        type=str,
+        default=os.environ.get(
+            "CONNECT_ALIGNER_REVISION",
+            config.funasr.model_revision,
+        ),
+        help="FunASR timestamp model revision",
+    )
     parser.add_argument("--connect_debug_dir", type=str, default=None, help="Connect candidate debug directory (default: output_stem_connect_debug)")
     parser.add_argument("--subtitle_offset", type=str, default="auto", help="Offset for subtitle times in milliseconds (float or \"auto\" to dynamically use active_start). Helps compensate for CTC alignment delays.")
     parser.add_argument(
         "--whisperx_language",
         type=str,
-        default="zh",
+        default=os.environ.get("WHISPERX_LANGUAGE", config.whisperx.language),
         help="WhisperX forced-alignment language for coherent multi-sentence groups",
     )
     parser.add_argument(
         "--whisperx_device",
         choices=("cuda", "cpu"),
-        default="cuda",
+        default=os.environ.get("WHISPERX_DEVICE", config.whisperx.device),
         help="WhisperX forced-alignment device; use cpu when GPU memory is limited",
     )
     parser.add_argument(
         "--whisperx_model",
         type=str,
-        default=DEFAULT_WHISPERX_MODEL,
+        default=os.environ.get("WHISPERX_MODEL", str(config.whisperx.model_dir)),
         help=(
             "Local WhisperX Wav2Vec2 alignment model directory. "
-            f"Default: {DEFAULT_WHISPERX_MODEL}"
+            f"Default: {config.whisperx.model_dir}"
         ),
     )
     parser.add_argument(
@@ -893,7 +928,14 @@ def main():
     parser.add_argument("--model_dir", type=str, default="checkpoints", help="Directory containing model weights")
     parser.add_argument("--cfg", type=str, default="checkpoints/config.yaml", help="Path to config.yaml")
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run CLI inference after strict runtime configuration preloading."""
+    config = preload_runtime_config(argv)
+    parser = build_argument_parser(config)
+    args = parser.parse_args(argv)
 
     try:
         mode = resolve_cli_mode(
@@ -969,6 +1011,8 @@ def main():
     print(f">> Initializing IndexTTS2 (FP16={args.fp16}, Compile={args.compile})...")
     
     try:
+        from indextts.infer_v2 import IndexTTS2
+
         tts = IndexTTS2(
             cfg_path=args.cfg,
             model_dir=args.model_dir,
