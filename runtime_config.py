@@ -145,11 +145,18 @@ def _resolve_model_reference(
 ) -> str:
     """Resolve path-like model references while preserving symbolic model IDs."""
     model = _require_string(value, section, field)
+    path_separators = tuple(
+        separator for separator in (os.sep, os.altsep) if separator is not None
+    )
+    relative_prefixes = tuple(
+        prefix
+        for separator in path_separators
+        for prefix in (f".{separator}", f"..{separator}")
+    )
     path_like = (
         Path(model).is_absolute()
-        or model.startswith((".", "~"))
-        or "/" in model
-        or "\\" in model
+        or model.startswith("~")
+        or model.startswith(relative_prefixes)
     )
     if not path_like:
         return model

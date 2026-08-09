@@ -1205,6 +1205,7 @@ def _publish_outputs(temp_outputs: dict[str, str]) -> None:
                     staged.append((staging_path, destination))
                     shutil.copyfileobj(source, staging_file)
                     staging_file.flush()
+                    shutil.copymode(temp_path, staging_path)
                     os.fsync(staging_file.fileno())
         for staging_path, destination in staged:
             os.replace(staging_path, destination)

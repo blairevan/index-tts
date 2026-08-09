@@ -1,6 +1,8 @@
 """Tests for subtitle-aligned audio segment regeneration."""
 
 import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -387,8 +389,6 @@ class PublicationTests(unittest.TestCase):
 
     def test_publish_stages_in_destination_directory_before_replace(self) -> None:
         """Keep the formal path absent until its same-directory atomic replace."""
-        import os
-
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             temporary_output = root / "temporary.mp3"
@@ -419,8 +419,6 @@ class PublicationTests(unittest.TestCase):
 
     def test_later_replace_failure_rolls_back_outputs_and_staging(self) -> None:
         """Remove earlier publications and every staging file after later failure."""
-        import os
-
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             first_temporary = root / "temporary.mp3"
@@ -455,6 +453,21 @@ class PublicationTests(unittest.TestCase):
             self.assertFalse(first_destination.exists())
             self.assertFalse(second_destination.exists())
             self.assertEqual([], list(root.rglob(".*.tmp")))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX mode semantics")
+    def test_publish_preserves_source_artifact_mode(self) -> None:
+        """Publish a destination with the readable mode of its source artifact."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            temporary_output = root / "temporary.mp3"
+            destination = root / "published" / "output.mp3"
+            temporary_output.write_bytes(b"complete audio")
+            temporary_output.chmod(0o644)
+            source_mode = stat.S_IMODE(temporary_output.stat().st_mode)
+
+            _publish_outputs({str(destination): str(temporary_output)})
+
+            self.assertEqual(source_mode, stat.S_IMODE(destination.stat().st_mode))
 
 
 class AudioRegenerationTests(unittest.TestCase):

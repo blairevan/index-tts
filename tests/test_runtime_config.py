@@ -82,8 +82,41 @@ class RuntimeConfigTests(unittest.TestCase):
 
             self.assertEqual("fa-zh", config.funasr.model)
 
+    def test_preserves_namespaced_funasr_model_id(self) -> None:
+        """Keep slash-delimited FunASR model IDs unchanged."""
+        content = VALID_CONFIG.replace(
+            "  model: fa-zh\n",
+            "  model: iic/nlp-model\n",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            config = load_runtime_config(config_path)
+
+            self.assertEqual("iic/nlp-model", config.funasr.model)
+
+    def test_resolves_native_explicit_relative_funasr_model_path(self) -> None:
+        """Resolve explicit relative paths using the running platform separator."""
+        relative_model = f".{os.sep}models{os.sep}funasr"
+        content = VALID_CONFIG.replace(
+            "  model: fa-zh\n",
+            f"  model: {relative_model}\n",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir) / "configs"
+            config_dir.mkdir()
+            config_path = self._write_config(config_dir, content)
+
+            config = load_runtime_config(config_path)
+
+            self.assertEqual(
+                str((config_dir / relative_model).resolve()),
+                config.funasr.model,
+            )
+
+    @unittest.skipUnless(os.sep == "/", "requires POSIX path semantics")
     def test_resolves_relative_funasr_model_path_from_yaml_directory(self) -> None:
-        """Resolve path-like FunASR model values while preserving model IDs."""
+        """Resolve an explicit POSIX parent-relative FunASR model path."""
         content = VALID_CONFIG.replace(
             "  model: fa-zh\n",
             "  model: ../checkpoints/funasr/fa-zh\n",
