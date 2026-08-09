@@ -470,26 +470,32 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         torchaudio_stub.load = lambda path: (FakeWaveform(), 22050)
         torchaudio_stub.save = lambda *_args, **_kwargs: None
 
-        with patch.dict(
-            sys.modules,
-            {"torch": torch_stub, "torchaudio": torchaudio_stub},
-        ), patch.object(cli_v2, "change_audio_speed", return_value=None):
-            cli_v2.concatenate_audio_actions(
-                actions=[("text", "\x01[connect:课程门户首页\x01]副屏组件，")],
-                tts=FakeTTS(),
-                voice="voice.wav",
-                emo=None,
-                alpha=1.0,
-                emo_text=False,
-                max_tokens=120,
-                speed=0.8,
-                output_path="output.wav",
-                need_timestamps=True,
-                markup_version="26071300",
-                leading_silence=0.0,
-                trailing_silence=0.0,
-                connect_debug_dir="/tmp/output_connect_debug",
-            )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            debug_root = Path(temp_dir) / "output_connect_debug"
+            debug_root.mkdir()
+            with patch.dict(
+                sys.modules,
+                {"torch": torch_stub, "torchaudio": torchaudio_stub},
+            ), patch.object(cli_v2, "change_audio_speed", return_value=None):
+                cli_v2.concatenate_audio_actions(
+                    actions=[
+                        ("text", "\x01[connect:课程门户首页\x01]副屏组件，"),
+                        ("text", "\x01[connect:课程资源\x01]列表。"),
+                    ],
+                    tts=FakeTTS(),
+                    voice="voice.wav",
+                    emo=None,
+                    alpha=1.0,
+                    emo_text=False,
+                    max_tokens=120,
+                    speed=0.8,
+                    output_path=str(Path(temp_dir) / "output.wav"),
+                    need_timestamps=True,
+                    markup_version="26071300",
+                    leading_silence=0.0,
+                    trailing_silence=0.0,
+                    connect_debug_dir=str(debug_root),
+                )
 
         segment = inference_calls[0]["presegmented_segments"][0]
         self.assertEqual("课程门户首页", segment.connect_spans[0].text)
@@ -499,9 +505,37 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         )
         self.assertEqual(0.8, inference_calls[0]["connect_speech_speed"])
         self.assertEqual(
-            "/tmp/output_connect_debug/action_001",
+            f"{debug_root}_run_001/action_001",
             inference_calls[0]["connect_debug_dir"],
         )
+        self.assertEqual(
+            f"{debug_root}_run_001/action_002",
+            inference_calls[1]["connect_debug_dir"],
+        )
+
+    def test_no_connect_ignores_debug_path_collision(self) -> None:
+        """Skip debug path preparation when no action contains connect markup."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "output.wav"
+            debug_collision = Path(temp_dir) / "output_connect_debug"
+            debug_collision.write_text("not a directory", encoding="utf-8")
+            plans = cli_v2.build_synthesis_action_plans(
+                actions=[("text", "普通文本。")],
+                tokenizer=None,
+                max_char_len=80,
+                markup_version=None,
+                max_tokens=120,
+            )
+
+            prepared = cli_v2.prepare_connect_debug_dir(
+                uses_connect=any(plan.has_connect for plan in plans),
+                output_path=str(output_path),
+                configured_path=None,
+                protected_paths=[str(output_path)],
+            )
+
+            self.assertIsNone(prepared)
+            self.assertTrue(debug_collision.is_file())
 
     def test_resolves_default_connect_debug_directory(self) -> None:
         """Derive a persistent sibling directory from the official output."""
@@ -510,12 +544,17 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             cli_v2.resolve_connect_debug_dir("/tmp/output.mp3", None),
         )
 
-    def test_allocates_new_connect_debug_directory_for_retry(self) -> None:
+    def test_prepares_new_connect_debug_directory_for_retry(self) -> None:
         """Avoid reusing a partial debug tree left by an earlier execution."""
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir) / "output_connect_debug"
             base.mkdir()
-            allocated = cli_v2.allocate_connect_debug_dir(str(base))
+            allocated = cli_v2.prepare_connect_debug_dir(
+                uses_connect=True,
+                output_path=str(Path(temp_dir) / "output.wav"),
+                configured_path=str(base),
+                protected_paths=[str(Path(temp_dir) / "output.wav")],
+            )
             self.assertEqual(
                 str(Path(temp_dir) / "output_connect_debug_run_001"),
                 allocated,

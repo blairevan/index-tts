@@ -4,7 +4,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Protocol, Sequence
 
 from audio_segment_regenerator import (
     RegenerationOptions,
@@ -47,6 +47,28 @@ class CoherentSynthesisGroup:
 
     segment: ForcedSegment
     subtitle_units: tuple[ForcedSegment, ...]
+
+
+class TextTokenCounter(Protocol):
+    """Describe the tokenizer operation required for synthesis planning."""
+
+    def tokenize(self, text: str) -> Sequence[object]:
+        """Return the model tokens for one synthesis string."""
+
+
+@dataclass(frozen=True)
+class SynthesisActionPlan:
+    """Hold one parsed action and any coherent synthesis groups it requires."""
+
+    action_index: int
+    action_type: str
+    value: str | float
+    groups: tuple[CoherentSynthesisGroup, ...]
+
+    @property
+    def has_connect(self) -> bool:
+        """Return whether this action contains connect pronunciation markup."""
+        return any(group.segment.connect_spans for group in self.groups)
 
 
 @dataclass(frozen=True)
@@ -328,6 +350,46 @@ def build_coherent_synthesis_groups(
     return groups
 
 
+def build_synthesis_action_plans(
+    actions: Sequence[tuple[str, str | float]],
+    tokenizer: TextTokenCounter | None,
+    max_char_len: int,
+    markup_version: str | None,
+    max_tokens: int,
+) -> list[SynthesisActionPlan]:
+    """Precompute coherent groups so connect resources can be prepared lazily."""
+    plans: list[SynthesisActionPlan] = []
+    for action_index, (action_type, value) in enumerate(actions):
+        groups: tuple[CoherentSynthesisGroup, ...] = ()
+        if action_type == "text":
+            if not isinstance(value, str):
+                raise ValueError("Text synthesis actions require a string value.")
+            text_units = split_text_for_synthesis(
+                value,
+                max_char_len=max_char_len,
+                markup_version=markup_version,
+            )
+            groups = tuple(
+                build_coherent_synthesis_groups(
+                    text_units,
+                    max_synthesis_chars=(
+                        None if tokenizer is not None else max_char_len * 3
+                    ),
+                    tokenizer=tokenizer,
+                    max_tokens=max_tokens,
+                )
+            )
+        plans.append(
+            SynthesisActionPlan(
+                action_index=action_index,
+                action_type=action_type,
+                value=value,
+                groups=groups,
+            )
+        )
+    return plans
+
+
 def build_presegmented_subtitles(
     text_units: list[ForcedSegment],
     model_timestamps,
@@ -511,6 +573,20 @@ def allocate_connect_debug_dir(debug_dir: str) -> str:
         index += 1
 
 
+def prepare_connect_debug_dir(
+    uses_connect: bool,
+    output_path: str,
+    configured_path: str | None,
+    protected_paths: Sequence[str | None],
+) -> str | None:
+    """Resolve, validate, and allocate a debug root only when connect is used."""
+    if not uses_connect:
+        return None
+    requested_path = resolve_connect_debug_dir(output_path, configured_path)
+    validate_connect_debug_path(requested_path, list(protected_paths))
+    return allocate_connect_debug_dir(requested_path)
+
+
 def build_connect_selector(
     has_connect: bool,
     connect_candidates: int,
@@ -576,6 +652,7 @@ def concatenate_audio_actions(
     connect_max_shorten_ms=120.0,
     whisperx_aligner=None,
     subtitle_offset="auto",
+    connect_debug_protected_paths: Sequence[str | None] | None = None,
 ):
     import torch
     import torchaudio
@@ -586,36 +663,42 @@ def concatenate_audio_actions(
     current_time = 0.0
     all_timestamps = []
     first_active_start = None
-    
+
+    effective_max_tokens = min(max_tokens, MAX_TEXT_TOKENS_PER_SEGMENT)
+    tokenizer = getattr(tts, "tokenizer", None)
+    plans = build_synthesis_action_plans(
+        actions=actions,
+        tokenizer=tokenizer,
+        max_char_len=max_char_len,
+        markup_version=markup_version,
+        max_tokens=effective_max_tokens,
+    )
+    uses_connect = any(plan.has_connect for plan in plans)
+    prepared_connect_debug_dir = prepare_connect_debug_dir(
+        uses_connect=uses_connect,
+        output_path=output_path,
+        configured_path=connect_debug_dir,
+        protected_paths=(
+            connect_debug_protected_paths
+            if connect_debug_protected_paths is not None
+            else [output_path, voice, emo]
+        ),
+    )
+
     # Create temporary directory for segment synthesis
     with tempfile.TemporaryDirectory() as temp_dir:
-        effective_max_tokens = min(max_tokens, MAX_TEXT_TOKENS_PER_SEGMENT)
-        for idx, action in enumerate(actions):
-            action_type, val = action
+        for plan in plans:
+            idx = plan.action_index
+            action_type = plan.action_type
+            val = plan.value
             if action_type == 'text':
-                text_units = split_text_for_synthesis(
-                    val,
-                    max_char_len=max_char_len,
-                    markup_version=markup_version,
-                )
-                tokenizer = getattr(tts, "tokenizer", None)
-                coherent_groups = build_coherent_synthesis_groups(
-                    text_units,
-                    max_synthesis_chars=(
-                        None if tokenizer is not None else max_char_len * 3
-                    ),
-                    tokenizer=tokenizer,
-                    max_tokens=effective_max_tokens,
-                )
+                coherent_groups = list(plan.groups)
                 temp_segment_path = os.path.join(temp_dir, f"seg_{idx}.wav")
                 synth_text = clean_text_for_synthesis(
                     val, markup_version=markup_version
                 )
-                has_connect = any(
-                    group.segment.connect_spans for group in coherent_groups
-                )
                 selector = build_connect_selector(
-                    has_connect=has_connect,
+                    has_connect=plan.has_connect,
                     connect_candidates=connect_candidates,
                     connect_max_gap_ms=connect_max_gap_ms,
                     connect_aligner_model=connect_aligner_model,
@@ -625,11 +708,10 @@ def concatenate_audio_actions(
                 )
                 action_debug_dir = (
                     os.path.join(
-                        connect_debug_dir
-                        or resolve_connect_debug_dir(output_path, None),
+                        prepared_connect_debug_dir,
                         f"action_{idx + 1:03d}",
                     )
-                    if has_connect
+                    if plan.has_connect and prepared_connect_debug_dir is not None
                     else None
                 )
                 inference_result = tts.infer(
@@ -978,22 +1060,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         if args.connect_aligner_device != "cpu":
             raise ValueError("--connect_aligner_device currently supports cpu only.")
-        requested_connect_debug_dir = resolve_connect_debug_dir(
-            args.output, args.connect_debug_dir
-        )
-        validate_connect_debug_path(
-            requested_connect_debug_dir,
-            [
-                args.output,
-                args.srt,
-                args.json_subtitle,
-                args.source_audio,
-                args.source_subtitle,
-                args.voice,
-                args.emo,
-            ],
-        )
-        connect_debug_dir = allocate_connect_debug_dir(requested_connect_debug_dir)
         if regeneration_options is not None:
             validate_regeneration_paths(regeneration_options)
             if args.speed != 1.0:
@@ -1047,8 +1113,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 replacement_actions = parse_text_actions(
                     text_to_synthesize, markup_version=args.markup_version
                 )
+                configured_connect_debug_root = (
+                    args.connect_debug_dir
+                    if args.connect_debug_dir is not None
+                    else f"{os.path.splitext(os.path.abspath(args.output))[0]}_connect_debug"
+                )
                 replacement_debug_dir = os.path.join(
-                    connect_debug_root,
+                    configured_connect_debug_root,
                     f"replacement_{replacement_counter['value']:03d}",
                 )
                 concatenate_audio_actions(
@@ -1073,6 +1144,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                     connect_debug_dir=replacement_debug_dir,
                     connect_processing=args.connect_processing,
                     connect_max_shorten_ms=args.connect_max_shorten_ms,
+                    connect_debug_protected_paths=[
+                        args.output,
+                        args.srt,
+                        args.json_subtitle,
+                        args.source_audio,
+                        args.source_subtitle,
+                        args.voice,
+                        args.emo,
+                    ],
                 )
 
             def clean_replacement_subtitle(text: str) -> str:
@@ -1087,7 +1167,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
 
             replacement_counter = {"value": 0}
-            connect_debug_root = connect_debug_dir
             need_timestamps = bool(args.srt or args.json_subtitle)
             whisperx_aligner = (
                 WhisperXAligner(
@@ -1181,10 +1260,19 @@ def main(argv: Sequence[str] | None = None) -> None:
             connect_max_gap_ms=args.connect_max_gap_ms,
             connect_aligner_model=args.connect_aligner_model,
             connect_aligner_device=args.connect_aligner_device,
-            connect_debug_dir=connect_debug_dir,
+            connect_debug_dir=args.connect_debug_dir,
             connect_processing=args.connect_processing,
             connect_max_shorten_ms=args.connect_max_shorten_ms,
             whisperx_aligner=whisperx_aligner,
+            connect_debug_protected_paths=[
+                args.output,
+                args.srt,
+                args.json_subtitle,
+                args.source_audio,
+                args.source_subtitle,
+                args.voice,
+                args.emo,
+            ],
         )
 
         print(f"\n>> Success! Audio saved to: {args.output}")
