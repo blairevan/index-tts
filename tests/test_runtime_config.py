@@ -58,6 +58,34 @@ class RuntimeConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(FileNotFoundError, "运行时配置文件不存在"):
                 load_runtime_config(missing_path)
 
+    def test_wraps_yaml_parse_error_with_path_and_cause(self) -> None:
+        """Wrap malformed YAML without discarding its technical cause."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), "huggingface: [\n")
+
+            with self.assertRaises(ValueError) as caught:
+                load_runtime_config(config_path)
+
+            self.assertIn("运行时配置文件 YAML 解析失败", str(caught.exception))
+            self.assertIn(str(config_path.resolve()), str(caught.exception))
+            self.assertIsNotNone(caught.exception.__cause__)
+
+    def test_wraps_interpolation_error_with_path_and_cause(self) -> None:
+        """Wrap unresolved interpolation without discarding its technical cause."""
+        content = VALID_CONFIG.replace(
+            "  cache_dir: ../checkpoints/hf_cache\n",
+            "  cache_dir: ${missing.cache_dir}\n",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaises(ValueError) as caught:
+                load_runtime_config(config_path)
+
+            self.assertIn("运行时配置文件插值解析失败", str(caught.exception))
+            self.assertIn(str(config_path.resolve()), str(caught.exception))
+            self.assertIsNotNone(caught.exception.__cause__)
+
     def test_rejects_unknown_top_level_field(self) -> None:
         """Reject fields outside the exact top-level schema."""
         content = f"{VALID_CONFIG}\nunexpected: true\n"

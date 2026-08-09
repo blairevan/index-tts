@@ -159,7 +159,16 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
     if not source_path.is_file():
         raise FileNotFoundError(f"运行时配置文件不存在：{source_path}")
 
-    raw = OmegaConf.to_container(OmegaConf.load(source_path), resolve=True)
+    try:
+        loaded = OmegaConf.load(source_path)
+    except Exception as exc:
+        raise ValueError(f"运行时配置文件 YAML 解析失败：{source_path}") from exc
+
+    try:
+        raw = OmegaConf.to_container(loaded, resolve=True)
+    except Exception as exc:
+        raise ValueError(f"运行时配置文件插值解析失败：{source_path}") from exc
+
     mapping = _require_mapping(raw, "runtime configuration")
     _require_exact_keys(
         mapping,
