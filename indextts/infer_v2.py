@@ -2,6 +2,9 @@ import os
 from subprocess import CalledProcessError
 
 os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
+os.environ['HF_HUB_OFFLINE'] = '1'
+os.environ['TRANSFORMERS_OFFLINE'] = '1'
+os.environ['HF_DATASETS_OFFLINE'] = '1'
 import json
 import re
 import time
@@ -29,7 +32,7 @@ from indextts.s2mel.modules.audio import mel_spectrogram
 
 from transformers import AutoTokenizer
 from modelscope import AutoModelForCausalLM
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, utils as hf_utils
 import safetensors
 from transformers import SeamlessM4TFeatureExtractor
 import random
@@ -51,6 +54,7 @@ class IndexTTS2:
             use_accel (bool): whether to use acceleration engine for GPT2 or not.
             use_torch_compile (bool): whether to use torch.compile for optimization or not.
         """
+        init_start_time = time.time()
         if device is not None:
             self.device = device
             self.use_fp16 = False if device == "cpu" else use_fp16
@@ -84,6 +88,11 @@ class IndexTTS2:
 
         self.gpt = UnifiedVoice(**self.cfg.gpt, use_accel=self.use_accel)
         self.gpt_path = os.path.join(self.model_dir, self.cfg.gpt_checkpoint)
+        if not os.path.exists(self.gpt_path):
+            raise FileNotFoundError(
+                f">> [错误] 本地 GPT 模型文件不存在: {self.gpt_path}\n"
+                f">> 默认强制离线运行，禁止联网请求。请手动下载模型文件并存入 {self.gpt_path} 后重试！"
+            )
         load_checkpoint(self.gpt, self.gpt_path)
         self.gpt = self.gpt.to(self.device)
         if self.use_fp16:
@@ -112,22 +121,40 @@ class IndexTTS2:
                 print(f"{e!r}")
                 self.use_cuda_kernel = False
 
-        self.extract_features = SeamlessM4TFeatureExtractor.from_pretrained("facebook/w2v-bert-2.0")
-        self.semantic_model, self.semantic_mean, self.semantic_std = build_semantic_model(
-            os.path.join(self.model_dir, self.cfg.w2v_stat))
+        try:
+            self.extract_features = SeamlessM4TFeatureExtractor.from_pretrained("facebook/w2v-bert-2.0", local_files_only=True)
+        except Exception as e:
+            raise FileNotFoundError(
+                f">> [错误] 本地 FeatureExtractor 模型 facebook/w2v-bert-2.0 未找到！\n"
+                f">> 错误详情: {e}\n"
+                f">> 默认强制离线运行，禁止联网请求。请先手动下载该模型保存至本地缓存后重试。"
+            ) from e
+        w2v_stat_path = os.path.join(self.model_dir, self.cfg.w2v_stat)
+        if not os.path.exists(w2v_stat_path):
+            raise FileNotFoundError(f">> [错误] 本地 w2v_stat 统计文件不存在: {w2v_stat_path}")
+        self.semantic_model, self.semantic_mean, self.semantic_std = build_semantic_model(w2v_stat_path)
         self.semantic_model = self.semantic_model.to(self.device)
         self.semantic_model.eval()
         self.semantic_mean = self.semantic_mean.to(self.device)
         self.semantic_std = self.semantic_std.to(self.device)
 
         semantic_codec = build_semantic_codec(self.cfg.semantic_codec)
-        semantic_code_ckpt = hf_hub_download("amphion/MaskGCT", filename="semantic_codec/model.safetensors")
+        try:
+            semantic_code_ckpt = hf_hub_download("amphion/MaskGCT", filename="semantic_codec/model.safetensors", local_files_only=True)
+        except Exception as e:
+            raise FileNotFoundError(
+                f">> [错误] 本地 MaskGCT 语义 Codec 模型未找到！\n"
+                f">> 错误详情: {e}\n"
+                f">> 默认强制离线运行，禁止联网请求。请先手动下载 amphion/MaskGCT/semantic_codec/model.safetensors 保存至本地缓存后重试。"
+            ) from e
         safetensors.torch.load_model(semantic_codec, semantic_code_ckpt)
         self.semantic_codec = semantic_codec.to(self.device)
         self.semantic_codec.eval()
         print('>> semantic_codec weights restored from: {}'.format(semantic_code_ckpt))
 
         s2mel_path = os.path.join(self.model_dir, self.cfg.s2mel_checkpoint)
+        if not os.path.exists(s2mel_path):
+            raise FileNotFoundError(f">> [错误] 本地 s2mel 模型文件不存在: {s2mel_path}")
         s2mel = MyModel(self.cfg.s2mel, use_gpt_latent=True)
         s2mel, _, _, _ = load_checkpoint2(
             s2mel,
@@ -150,9 +177,16 @@ class IndexTTS2:
         print(">> s2mel weights restored from:", s2mel_path)
 
         # load campplus_model
-        campplus_ckpt_path = hf_hub_download(
-            "funasr/campplus", filename="campplus_cn_common.bin"
-        )
+        try:
+            campplus_ckpt_path = hf_hub_download(
+                "funasr/campplus", filename="campplus_cn_common.bin", local_files_only=True
+            )
+        except Exception as e:
+            raise FileNotFoundError(
+                f">> [错误] 本地 CAMPPlus 说话人模型 funasr/campplus 未找到！\n"
+                f">> 错误详情: {e}\n"
+                f">> 默认强制离线运行，禁止联网请求。请先手动下载 campplus_cn_common.bin 保存至本地缓存后重试。"
+            ) from e
         campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
         campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
         self.campplus_model = campplus_model.to(self.device)
@@ -160,13 +194,22 @@ class IndexTTS2:
         print(">> campplus_model weights restored from:", campplus_ckpt_path)
 
         bigvgan_name = self.cfg.vocoder.name
-        self.bigvgan = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=self.use_cuda_kernel)
+        try:
+            self.bigvgan = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=self.use_cuda_kernel, local_files_only=True)
+        except Exception as e:
+            raise FileNotFoundError(
+                f">> [错误] 本地 BigVGAN 声码器模型 {bigvgan_name} 未找到！\n"
+                f">> 错误详情: {e}\n"
+                f">> 默认强制离线运行，禁止联网请求。请先手动下载 {bigvgan_name} 保存至本地缓存后重试。"
+            ) from e
         self.bigvgan = self.bigvgan.to(self.device)
         self.bigvgan.remove_weight_norm()
         self.bigvgan.eval()
         print(">> bigvgan weights restored from:", bigvgan_name)
 
         self.bpe_path = os.path.join(self.model_dir, self.cfg.dataset["bpe_model"])
+        if not os.path.exists(self.bpe_path):
+            raise FileNotFoundError(f">> [错误] 本地 BPE 模型文件不存在: {self.bpe_path}")
         self.normalizer = TextNormalizer(enable_glossary=True)
         self.normalizer.load()
         print(">> TextNormalizer loaded")
@@ -179,11 +222,17 @@ class IndexTTS2:
             self.normalizer.load_glossary_from_yaml(self.glossary_path)
             print(">> Glossary loaded from:", self.glossary_path)
 
-        emo_matrix = torch.load(os.path.join(self.model_dir, self.cfg.emo_matrix))
+        emo_matrix_path = os.path.join(self.model_dir, self.cfg.emo_matrix)
+        if not os.path.exists(emo_matrix_path):
+            raise FileNotFoundError(f">> [错误] 本地情感特征文件不存在: {emo_matrix_path}")
+        emo_matrix = torch.load(emo_matrix_path)
         self.emo_matrix = emo_matrix.to(self.device)
         self.emo_num = list(self.cfg.emo_num)
 
-        spk_matrix = torch.load(os.path.join(self.model_dir, self.cfg.spk_matrix))
+        spk_matrix_path = os.path.join(self.model_dir, self.cfg.spk_matrix)
+        if not os.path.exists(spk_matrix_path):
+            raise FileNotFoundError(f">> [错误] 本地说话人特征文件不存在: {spk_matrix_path}")
+        spk_matrix = torch.load(spk_matrix_path)
         self.spk_matrix = spk_matrix.to(self.device)
 
         self.emo_matrix = torch.split(self.emo_matrix, self.emo_num)
@@ -213,6 +262,7 @@ class IndexTTS2:
         # 进度引用显示（可选）
         self.gr_progress = None
         self.model_version = self.cfg.version if hasattr(self.cfg, "version") else None
+        print(f">> Total model loading time: {time.time() - init_start_time:.2f} seconds")
 
     @torch.no_grad()
     def get_emb(self, input_features, attention_mask):
@@ -862,12 +912,24 @@ def find_most_similar_cosine(query_vector, matrix):
 class QwenEmotion:
     def __init__(self, model_dir):
         self.model_dir = model_dir
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.model_dir,
-            torch_dtype="float16",  # "auto"
-            device_map="auto"
-        )
+        if not os.path.exists(self.model_dir):
+            raise FileNotFoundError(
+                f">> [错误] 本地 Qwen 情感分析模型目录不存在: {self.model_dir}\n"
+                f">> 默认强制离线运行，禁止联网请求。请手动下载 Qwen 情感模型保存至 {self.model_dir} 目录后重试。"
+            )
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir, local_files_only=True)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.model_dir,
+                torch_dtype="float16",  # "auto"
+                device_map="auto",
+                local_files_only=True
+            )
+        except Exception as e:
+            raise FileNotFoundError(
+                f">> [错误] 加载本地 Qwen 情感分析模型失败 ({self.model_dir}): {e}\n"
+                f">> 默认强制离线运行，禁止联网请求。请检查本地模型文件完整性后重试。"
+            ) from e
         self.prompt = "文本情感分类"
         self.cn_key_to_en = {
             "高兴": "happy",

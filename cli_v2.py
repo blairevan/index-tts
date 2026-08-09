@@ -2,10 +2,14 @@ import os
 import argparse
 import math
 import sys
+from dataclasses import dataclass
+from typing import Sequence
 
 from audio_segment_regenerator import (
     RegenerationOptions,
     ReplacementRequest,
+    build_weighted_sentence_timings,
+    SentenceTiming,
     parse_replacements,
     regenerate_audio_segments,
     resolve_debug_segments_dir,
@@ -20,9 +24,17 @@ from connect_candidate_selector import (
 )
 from connect_markup import ForcedSegment, split_forced_segments
 from connect_waveform_processor import ConservativeProcessingOptions
+from whisperx_alignment import WhisperXAligner, build_sentence_boundaries
+
+DEFAULT_WHISPERX_MODEL = os.environ.get(
+    "WHISPERX_MODEL",
+    "/root/digital_human/whisperx/models/zh",
+)
 
 # 1. 导入 IndexTTS2 (这会触发原脚本中的缓存路径设置)
 from indextts.infer_v2 import IndexTTS2
+
+MAX_TEXT_TOKENS_PER_SEGMENT = 120
 
 # 2. 立即覆盖为系统默认路径，防止重复下载
 # 这将确保 CLI 使用与 WebUI 相同的 /root/.cache/huggingface 目录
@@ -32,6 +44,87 @@ if "HF_ENDPOINT" not in os.environ:
 
 # 解决脚本在不同目录下运行时的模块导入问题
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+
+@dataclass(frozen=True)
+class CoherentSynthesisGroup:
+    """Hold one continuous TTS request and the subtitle units it contains."""
+
+    segment: ForcedSegment
+    subtitle_units: tuple[ForcedSegment, ...]
+
+
+@dataclass(frozen=True)
+class WaveformActivitySummary:
+    """Describe waveform bounds used only for timing diagnostics."""
+
+    sample_count: int
+    duration_seconds: float
+    peak_amplitude: float | None
+    activity_threshold: float | None
+    active_start_seconds: float | None
+    active_end_seconds: float | None
+
+
+def summarize_waveform_activity(
+    waveform,
+    sample_rate: int,
+) -> WaveformActivitySummary:
+    """Estimate active waveform bounds using a conservative relative threshold."""
+    if sample_rate <= 0:
+        raise ValueError("Waveform sample rate must be positive.")
+    sample_count = int(waveform.shape[-1])
+    duration_seconds = sample_count / sample_rate
+    try:
+        absolute_waveform = waveform.detach().abs()
+        if absolute_waveform.numel() == 0:
+            return WaveformActivitySummary(
+                sample_count,
+                duration_seconds,
+                0.0,
+                0.0001,
+                None,
+                None,
+            )
+        peak_amplitude = float(absolute_waveform.max().item())
+        activity_threshold = max(peak_amplitude * 0.01, 0.0001)
+        channel_activity = absolute_waveform.amax(dim=0)
+        active_indices = (channel_activity >= activity_threshold).nonzero(
+            as_tuple=False
+        ).flatten()
+        if active_indices.numel() == 0:
+            active_start_seconds = None
+            active_end_seconds = None
+        else:
+            active_start_seconds = int(active_indices[0].item()) / sample_rate
+            active_end_seconds = (int(active_indices[-1].item()) + 1) / sample_rate
+        return WaveformActivitySummary(
+            sample_count,
+            duration_seconds,
+            peak_amplitude,
+            activity_threshold,
+            active_start_seconds,
+            active_end_seconds,
+        )
+    except (AttributeError, TypeError):
+        return WaveformActivitySummary(
+            sample_count,
+            duration_seconds,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _format_timing_debug_value(value: float | None) -> str:
+    """Format an optional timing diagnostic value consistently."""
+    return "unavailable" if value is None else f"{value:.3f}"
+
+
+def _format_activity_debug_value(value: float | None) -> str:
+    """Format low-amplitude diagnostic values without rounding them to zero."""
+    return "unavailable" if value is None else f"{value:.6f}"
 
 
 def format_seconds_to_srt_time(seconds):
@@ -138,6 +231,108 @@ def split_text_for_synthesis(
     )
 
 
+def _merge_forced_segments(units: list[ForcedSegment]) -> ForcedSegment:
+    """Merge adjacent subtitle units into one continuous synthesis segment."""
+    if not units:
+        raise ValueError("A coherent synthesis group must contain subtitle units.")
+    synthesis_parts: list[str] = []
+    subtitle_parts: list[str] = []
+    alignment_parts: list[str] = []
+    alignment_offsets: list[int | None] = []
+    connect_spans = []
+    synthesis_offset = 0
+    for unit in units:
+        synthesis_parts.append(unit.synthesis_text)
+        subtitle_parts.append(unit.subtitle_text)
+        alignment_parts.append(unit.alignment_text)
+        alignment_offsets.extend(
+            None if offset is None else synthesis_offset + offset
+            for offset in unit.alignment_source_offsets
+        )
+        connect_spans.extend(
+            type(span)(
+                text=span.text,
+                start_char=synthesis_offset + span.start_char,
+                end_char=synthesis_offset + span.end_char,
+            )
+            for span in unit.connect_spans
+        )
+        synthesis_offset += len(unit.synthesis_text)
+    return ForcedSegment(
+        synthesis_text="".join(synthesis_parts),
+        subtitle_text="".join(subtitle_parts),
+        connect_spans=tuple(connect_spans),
+        alignment_text="".join(alignment_parts),
+        alignment_source_offsets=tuple(alignment_offsets),
+    )
+
+
+def build_coherent_synthesis_groups(
+    units: list[ForcedSegment],
+    max_synthesis_chars: int | None = None,
+    tokenizer=None,
+    max_tokens: int = MAX_TEXT_TOKENS_PER_SEGMENT,
+) -> list[CoherentSynthesisGroup]:
+    """Pack adjacent subtitle units without exceeding the model token limit."""
+    if tokenizer is None and (max_synthesis_chars is None or max_synthesis_chars <= 0):
+        raise ValueError("Maximum coherent synthesis length must be positive.")
+    if tokenizer is not None and max_tokens <= 0:
+        raise ValueError("Maximum synthesis token count must be positive.")
+
+    def exceeds_limit(candidate: list[ForcedSegment]) -> bool:
+        """Check a candidate group against the configured character or token limit."""
+        merged = _merge_forced_segments(candidate)
+        if tokenizer is not None:
+            return len(tokenizer.tokenize(merged.synthesis_text)) > max_tokens
+        return len(merged.synthesis_text) > max_synthesis_chars
+
+    groups: list[CoherentSynthesisGroup] = []
+    current_units: list[ForcedSegment] = []
+    current_length = 0
+    for unit in units:
+        unit_length = len(unit.synthesis_text)
+        candidate_units = [*current_units, unit]
+        if current_units and exceeds_limit(candidate_units):
+            groups.append(
+                CoherentSynthesisGroup(
+                    segment=_merge_forced_segments(current_units),
+                    subtitle_units=tuple(current_units),
+                )
+            )
+            current_units = []
+            current_length = 0
+            candidate_units = [unit]
+        if exceeds_limit(candidate_units):
+            sub_units = split_forced_segments(unit.synthesis_text, max_char_len=30)
+            if len(sub_units) > 1:
+                sub_groups = build_coherent_synthesis_groups(
+                    sub_units,
+                    max_synthesis_chars=max_synthesis_chars,
+                    tokenizer=tokenizer,
+                    max_tokens=max_tokens,
+                )
+                groups.extend(sub_groups)
+                continue
+            limit_description = (
+                f"{max_tokens} tokens"
+                if tokenizer is not None
+                else f"{max_synthesis_chars} characters"
+            )
+            raise ValueError(
+                f"One synthesis unit exceeds the internal limit of {limit_description}."
+            )
+        current_units.append(unit)
+        current_length += unit_length
+    if current_units:
+        groups.append(
+            CoherentSynthesisGroup(
+                segment=_merge_forced_segments(current_units),
+                subtitle_units=tuple(current_units),
+            )
+        )
+    return groups
+
+
 def build_presegmented_subtitles(
     text_units: list[ForcedSegment],
     model_timestamps,
@@ -180,6 +375,103 @@ def build_presegmented_subtitles(
     return subtitles
 
 
+def build_coherent_group_subtitles(
+    groups: list[CoherentSynthesisGroup],
+    group_timestamps,
+    current_time: float,
+    generated_duration: float,
+    audio_path: str,
+    alignment_resolver: WhisperXAligner | None = None,
+):
+    """Build readable subtitle boundaries from continuous group durations."""
+    if len(groups) != len(group_timestamps):
+        raise ValueError(
+            "IndexTTS timestamp count does not match coherent synthesis groups."
+        )
+    subtitles = []
+    previous_end = 0.0
+    for index, (group, timestamp) in enumerate(zip(groups, group_timestamps), 1):
+        group_start = float(timestamp.get("start", 0.0))
+        group_end = float(timestamp.get("end", group_start))
+        if (
+            not math.isfinite(group_start)
+            or not math.isfinite(group_end)
+            or group_start < previous_end
+            or group_end <= group_start
+        ):
+            raise ValueError(f"IndexTTS returned invalid group timestamp #{index}.")
+        print(
+            f">> [timing-debug] coherent_group={index} "
+            f"model_start={group_start:.3f} model_end={group_end:.3f} "
+            f"current_time={current_time:.3f} "
+            f"subtitle_units={len(group.subtitle_units)}"
+        )
+        boundaries = None
+        if alignment_resolver is not None and len(group.subtitle_units) > 1:
+            alignment_texts = [
+                unit.alignment_text for unit in group.subtitle_units
+            ]
+            if all(alignment_texts):
+                try:
+                    characters = alignment_resolver.align(
+                        audio_path,
+                        group.segment.alignment_text,
+                        group_start,
+                        group_end,
+                    )
+                    raw_boundaries = build_sentence_boundaries(
+                        alignment_texts,
+                        characters,
+                    )
+                    boundaries = raw_boundaries
+                    leading_interval = raw_boundaries[0][0] - group_start
+                    print(
+                        f">> [timing-debug] coherent_group={index} "
+                        f"raw_first_start={raw_boundaries[0][0]:.3f} "
+                        f"raw_first_end={raw_boundaries[0][1]:.3f} "
+                        f"raw_last_start={raw_boundaries[-1][0]:.3f} "
+                        f"raw_last_end={raw_boundaries[-1][1]:.3f} "
+                        f"leading_interval={leading_interval:.3f}"
+                    )
+                    print(
+                        f">> WhisperX aligned coherent group {index} "
+                        f"with {len(characters)} characters"
+                    )
+                except Exception as exc:
+                    print(
+                        f">> WhisperX alignment fallback for group {index}: {exc}"
+                    )
+        if boundaries is None:
+            group_samples = round((group_end - group_start) * 1000)
+            timings = build_weighted_sentence_timings(
+                [unit.subtitle_text for unit in group.subtitle_units],
+                group_samples,
+                0,
+                0,
+            )
+            boundaries = tuple(
+                (
+                    group_start + timing.start_sample / 1000,
+                    group_start + timing.end_sample / 1000,
+                )
+                for timing in timings
+            )
+        for unit, (start, end) in zip(group.subtitle_units, boundaries):
+            subtitles.append(
+                {
+                    "start": round(current_time + start, 3),
+                    "end": round(current_time + end, 3),
+                    "text": unit.subtitle_text,
+                }
+            )
+        previous_end = group_end
+    if abs(previous_end - generated_duration) > 0.002:
+        raise ValueError(
+            "IndexTTS group timestamps do not match the generated WAV duration."
+        )
+    return subtitles
+
+
 def resolve_connect_debug_dir(
     output_path: str,
     explicit_path: str | None,
@@ -210,6 +502,18 @@ def validate_connect_debug_path(
         raise ValueError(
             f"Connect debug path exists and is not a directory: {debug_dir}"
         )
+
+
+def allocate_connect_debug_dir(debug_dir: str) -> str:
+    """Choose an unused debug directory so retries never reuse partial evidence."""
+    if not os.path.exists(debug_dir):
+        return debug_dir
+    index = 1
+    while True:
+        candidate = f"{debug_dir}_run_{index:03d}"
+        if not os.path.exists(candidate):
+            return candidate
+        index += 1
 
 
 def build_connect_selector(
@@ -266,7 +570,8 @@ def concatenate_audio_actions(
     need_timestamps,
     max_char_len=80,
     markup_version=None,
-    boundary_silence=0.3,
+    leading_silence=300.0,
+    trailing_silence=300.0,
     connect_candidates=3,
     connect_max_gap_ms=None,
     connect_aligner_model="fa-zh",
@@ -274,6 +579,8 @@ def concatenate_audio_actions(
     connect_debug_dir=None,
     connect_processing="conservative",
     connect_max_shorten_ms=120.0,
+    whisperx_aligner=None,
+    subtitle_offset="auto",
 ):
     import torch
     import torchaudio
@@ -283,9 +590,11 @@ def concatenate_audio_actions(
     sample_rate = 22050
     current_time = 0.0
     all_timestamps = []
+    first_active_start = None
     
     # Create temporary directory for segment synthesis
     with tempfile.TemporaryDirectory() as temp_dir:
+        effective_max_tokens = min(max_tokens, MAX_TEXT_TOKENS_PER_SEGMENT)
         for idx, action in enumerate(actions):
             action_type, val = action
             if action_type == 'text':
@@ -294,11 +603,22 @@ def concatenate_audio_actions(
                     max_char_len=max_char_len,
                     markup_version=markup_version,
                 )
+                tokenizer = getattr(tts, "tokenizer", None)
+                coherent_groups = build_coherent_synthesis_groups(
+                    text_units,
+                    max_synthesis_chars=(
+                        None if tokenizer is not None else max_char_len * 3
+                    ),
+                    tokenizer=tokenizer,
+                    max_tokens=effective_max_tokens,
+                )
                 temp_segment_path = os.path.join(temp_dir, f"seg_{idx}.wav")
                 synth_text = clean_text_for_synthesis(
                     val, markup_version=markup_version
                 )
-                has_connect = any(unit.connect_spans for unit in text_units)
+                has_connect = any(
+                    group.segment.connect_spans for group in coherent_groups
+                )
                 selector = build_connect_selector(
                     has_connect=has_connect,
                     connect_candidates=connect_candidates,
@@ -324,10 +644,12 @@ def concatenate_audio_actions(
                     emo_audio_prompt=emo,
                     emo_alpha=alpha,
                     use_emo_text=emo_text,
-                    max_text_tokens_per_segment=max_tokens,
+                    max_text_tokens_per_segment=effective_max_tokens,
                     verbose=False,
                     return_timestamps=need_timestamps,
-                    presegmented_segments=text_units,
+                    presegmented_segments=[
+                        group.segment for group in coherent_groups
+                    ],
                     connect_selector=selector,
                     connect_speech_speed=speed,
                     connect_debug_dir=action_debug_dir,
@@ -335,15 +657,32 @@ def concatenate_audio_actions(
                 waveform, sr = torchaudio.load(temp_segment_path)
                 sample_rate = sr
                 duration = waveform.shape[-1] / sr
+                activity = summarize_waveform_activity(waveform, sr)
+                if first_active_start is None:
+                    first_active_start = activity.active_start_seconds
+                print(
+                    f">> [timing-debug] generated_action={idx + 1} "
+                    f"samples={activity.sample_count} sample_rate={sr} "
+                    f"duration={activity.duration_seconds:.3f} "
+                    f"peak={_format_activity_debug_value(activity.peak_amplitude)} "
+                    f"activity_threshold="
+                    f"{_format_activity_debug_value(activity.activity_threshold)} "
+                    f"active_start="
+                    f"{_format_timing_debug_value(activity.active_start_seconds)} "
+                    f"active_end="
+                    f"{_format_timing_debug_value(activity.active_end_seconds)}"
+                )
                 if need_timestamps:
                     if not isinstance(inference_result, tuple):
                         raise ValueError("IndexTTS returned no segment timestamps.")
                     all_timestamps.extend(
-                        build_presegmented_subtitles(
-                            text_units,
+                        build_coherent_group_subtitles(
+                            coherent_groups,
                             inference_result[1],
                             current_time,
                             duration,
+                            temp_segment_path,
+                            whisperx_aligner,
                         )
                     )
                 waveforms.append(waveform)
@@ -359,6 +698,8 @@ def concatenate_audio_actions(
                 
     if waveforms:
         final_waveform = torch.cat(waveforms, dim=-1)
+        diagnostic_waveform = final_waveform
+        diagnostic_sample_rate = sample_rate
         if os.path.dirname(output_path) != "":
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
         torchaudio.save(output_path, final_waveform, sample_rate)
@@ -373,23 +714,83 @@ def concatenate_audio_actions(
                 stretched_duration = (
                     stretched_waveform.shape[-1] / stretched_sample_rate
                 )
+                diagnostic_waveform = stretched_waveform
+                diagnostic_sample_rate = stretched_sample_rate
                 duration_scale = stretched_duration / original_duration
                 for sub in all_timestamps:
                     sub["start"] = round(sub["start"] * duration_scale, 3)
                     sub["end"] = round(sub["end"] * duration_scale, 3)
 
-        if boundary_silence > 0:
+        pre_padding_duration = (
+            diagnostic_waveform.shape[-1] / diagnostic_sample_rate
+        )
+        raw_leading = 300.0 if leading_silence is None else leading_silence
+        raw_trailing = 300.0 if trailing_silence is None else trailing_silence
+        eff_leading = raw_leading / 1000.0
+        eff_trailing = raw_trailing / 1000.0
+
+        first_subtitle_start = (
+            all_timestamps[0]["start"] if all_timestamps else None
+        )
+        last_subtitle_end = (
+            all_timestamps[-1]["end"] if all_timestamps else None
+        )
+        print(
+            f">> [timing-debug] output_before_padding "
+            f"audio_duration={pre_padding_duration:.3f} "
+            f"leading_silence={eff_leading:.3f} trailing_silence={eff_trailing:.3f} "
+            f"first_subtitle_start="
+            f"{_format_timing_debug_value(first_subtitle_start)} "
+            f"last_subtitle_end="
+            f"{_format_timing_debug_value(last_subtitle_end)}"
+        )
+
+        if eff_leading > 0 or eff_trailing > 0:
             padded_waveform, sample_rate = torchaudio.load(output_path)
             padded_waveform = pad_waveform_boundaries(
                 padded_waveform,
                 sample_rate,
-                boundary_silence,
+                (eff_leading, eff_trailing),
             )
             torchaudio.save(output_path, padded_waveform, sample_rate)
-            if need_timestamps:
+            if need_timestamps and eff_leading > 0:
                 for sub in all_timestamps:
-                    sub["start"] = round(sub["start"] + boundary_silence, 3)
-                    sub["end"] = round(sub["end"] + boundary_silence, 3)
+                    sub["start"] = round(sub["start"] + eff_leading, 3)
+                    sub["end"] = round(sub["end"] + eff_leading, 3)
+            post_padding_duration = padded_waveform.shape[-1] / sample_rate
+        else:
+            post_padding_duration = pre_padding_duration
+
+        if need_timestamps and all_timestamps:
+            offset_val = 0.0
+            if subtitle_offset == "auto":
+                offset_val = first_active_start if first_active_start is not None else 0.0
+            else:
+                offset_val = float(subtitle_offset) / 1000.0  # Convert ms to seconds
+            
+            if offset_val != 0.0:
+                for i, sub in enumerate(all_timestamps):
+                    if i == 0:
+                        sub["end"] = max(sub["start"], round(sub["end"] - offset_val, 3))
+                    else:
+                        sub["start"] = max(0.0, round(sub["start"] - offset_val, 3))
+                        sub["end"] = max(sub["start"], round(sub["end"] - offset_val, 3))
+
+        first_subtitle_start = (
+            all_timestamps[0]["start"] if all_timestamps else None
+        )
+        last_subtitle_end = (
+            all_timestamps[-1]["end"] if all_timestamps else None
+        )
+        print(
+            f">> [timing-debug] output_after_padding "
+            f"audio_duration={post_padding_duration:.3f} "
+            f"leading_silence={eff_leading:.3f} trailing_silence={eff_trailing:.3f} "
+            f"first_subtitle_start="
+            f"{_format_timing_debug_value(first_subtitle_start)} "
+            f"last_subtitle_end="
+            f"{_format_timing_debug_value(last_subtitle_end)}"
+        )
                     
     return all_timestamps
 
@@ -421,7 +822,8 @@ def main():
     parser.add_argument("-v", "--voice", type=str, required=True, help="Path to speaker reference audio (.wav)")
     parser.add_argument("-o", "--output", type=str, default="output_cli.wav", help="Output path for generated audio")
     parser.add_argument("--speed", type=float, default=1.0, help="Full-text audio playback speed factor (e.g. 1.2 or 0.8)")
-    parser.add_argument("--boundary_silence", type=float, default=0.3, help="Silence duration in seconds added before and after the generated audio")
+    parser.add_argument("--leading_silence", type=float, default=300.0, help="Silence duration in milliseconds added before the generated audio (default: 300)")
+    parser.add_argument("--trailing_silence", type=float, default=300.0, help="Silence duration in milliseconds added after the generated audio (default: 300)")
     parser.add_argument("--source_audio", type=str, default=None, help="Source MP3 for subtitle-aligned segment regeneration")
     parser.add_argument("--source_subtitle", type=str, default=None, help="Source SRT or JSON subtitle for segment regeneration")
     parser.add_argument("--regenerate_segments", type=str, default=None, help="JSON array of [start, end, replacement text, speechSpeed] items")
@@ -431,6 +833,28 @@ def main():
     parser.add_argument("--connect_aligner_model", type=str, default="fa-zh", help="FunASR timestamp model name or local path")
     parser.add_argument("--connect_aligner_device", type=str, default="cpu", help="Connect aligner device; first release supports cpu only")
     parser.add_argument("--connect_debug_dir", type=str, default=None, help="Connect candidate debug directory (default: output_stem_connect_debug)")
+    parser.add_argument("--subtitle_offset", type=str, default="auto", help="Offset for subtitle times in milliseconds (float or \"auto\" to dynamically use active_start). Helps compensate for CTC alignment delays.")
+    parser.add_argument(
+        "--whisperx_language",
+        type=str,
+        default="zh",
+        help="WhisperX forced-alignment language for coherent multi-sentence groups",
+    )
+    parser.add_argument(
+        "--whisperx_device",
+        choices=("cuda", "cpu"),
+        default="cuda",
+        help="WhisperX forced-alignment device; use cpu when GPU memory is limited",
+    )
+    parser.add_argument(
+        "--whisperx_model",
+        type=str,
+        default=DEFAULT_WHISPERX_MODEL,
+        help=(
+            "Local WhisperX Wav2Vec2 alignment model directory. "
+            f"Default: {DEFAULT_WHISPERX_MODEL}"
+        ),
+    )
     parser.add_argument(
         "--connect_processing",
         choices=("conservative", "off"),
@@ -461,7 +885,7 @@ def main():
     # Subtitle arguments
     parser.add_argument("--srt", type=str, default=None, help="Output path for SRT subtitle file (Optional)")
     parser.add_argument("--json_subtitle", type=str, default=None, help="Output path for JSON subtitle file (Optional)")
-    parser.add_argument("--max_tokens", type=int, default=120, help="Max tokens per segment (lower values like 20-30 force shorter subtitle segments)")
+    parser.add_argument("--max_tokens", type=int, default=120, help="Maximum model token limit; internal grouping never exceeds 120 tokens")
     parser.add_argument("--max_char_len", type=int, default=80, help="Maximum display length used to split text before synthesis")
     parser.add_argument("--markup_version", type=str, default=None, help="Markup format version")
 
@@ -485,6 +909,12 @@ def main():
             if mode == "regeneration"
             else []
         )
+        requested_debug_segments_dir = resolve_debug_segments_dir(
+            args.output, args.debug_segments_dir
+        )
+        debug_segments_dir = allocate_connect_debug_dir(
+            requested_debug_segments_dir
+        )
         regeneration_options = (
             RegenerationOptions(
                 source_audio=args.source_audio,
@@ -492,9 +922,7 @@ def main():
                 output_audio=args.output,
                 output_srt=args.srt,
                 output_json=args.json_subtitle,
-                debug_segments_dir=resolve_debug_segments_dir(
-                    args.output, args.debug_segments_dir
-                ),
+                debug_segments_dir=debug_segments_dir,
             )
             if mode == "regeneration"
             else None
@@ -508,8 +936,11 @@ def main():
         )
         if args.connect_aligner_device != "cpu":
             raise ValueError("--connect_aligner_device currently supports cpu only.")
+        requested_connect_debug_dir = resolve_connect_debug_dir(
+            args.output, args.connect_debug_dir
+        )
         validate_connect_debug_path(
-            resolve_connect_debug_dir(args.output, args.connect_debug_dir),
+            requested_connect_debug_dir,
             [
                 args.output,
                 args.srt,
@@ -520,6 +951,7 @@ def main():
                 args.emo,
             ],
         )
+        connect_debug_dir = allocate_connect_debug_dir(requested_connect_debug_dir)
         if regeneration_options is not None:
             validate_regeneration_paths(regeneration_options)
             if args.speed != 1.0:
@@ -566,8 +998,10 @@ def main():
             ) -> None:
                 """Synthesize one replacement segment with current CLI options."""
                 replacement_counter["value"] += 1
+                
+                text_to_synthesize = "".join(request.text) if isinstance(request.text, list) else request.text
                 replacement_actions = parse_text_actions(
-                    request.text, markup_version=args.markup_version
+                    text_to_synthesize, markup_version=args.markup_version
                 )
                 replacement_debug_dir = os.path.join(
                     connect_debug_root,
@@ -586,7 +1020,8 @@ def main():
                     need_timestamps=False,
                     max_char_len=args.max_char_len,
                     markup_version=args.markup_version,
-                    boundary_silence=0.0,
+                    leading_silence=0.0,
+                    trailing_silence=0.0,
                     connect_candidates=args.connect_candidates,
                     connect_max_gap_ms=args.connect_max_gap_ms,
                     connect_aligner_model=args.connect_aligner_model,
@@ -608,15 +1043,55 @@ def main():
                 )
 
             replacement_counter = {"value": 0}
-            connect_debug_root = resolve_connect_debug_dir(
-                args.output,
-                args.connect_debug_dir,
+            connect_debug_root = connect_debug_dir
+            need_timestamps = bool(args.srt or args.json_subtitle)
+            whisperx_aligner = (
+                WhisperXAligner(
+                    language=args.whisperx_language,
+                    device=args.whisperx_device,
+                    model_name=args.whisperx_model,
+                )
+                if need_timestamps
+                else None
             )
+
+            def regeneration_alignment_resolver(
+                segment_path: str,
+                text: str,
+                sentence_texts: Sequence[str],
+                generated_samples: int,
+                sample_rate: int,
+            ) -> list[SentenceTiming]:
+                if whisperx_aligner is None:
+                    raise RuntimeError("WhisperX aligner is unavailable.")
+                group_start = 0.0
+                group_end = generated_samples / sample_rate
+                characters = whisperx_aligner.align(
+                    segment_path,
+                    text,
+                    group_start,
+                    group_end,
+                )
+                boundaries = build_sentence_boundaries(
+                    sentence_texts,
+                    characters,
+                )
+                return [
+                    SentenceTiming(
+                        round(start * sample_rate),
+                        round(end * sample_rate),
+                    )
+                    for start, end in boundaries
+                ]
+
             result = regenerate_audio_segments(
                 options=regeneration_options,
                 requests=replacement_requests,
                 segment_generator=generate_replacement_segment,
                 subtitle_cleaner=clean_replacement_subtitle,
+                alignment_resolver=(
+                    regeneration_alignment_resolver if whisperx_aligner is not None else None
+                ),
             )
             print(f"\n>> Success! Audio saved to: {result.output_audio}")
             if result.output_srt:
@@ -628,6 +1103,15 @@ def main():
             return
 
         need_timestamps = bool(args.srt or args.json_subtitle)
+        whisperx_aligner = (
+            WhisperXAligner(
+                language=args.whisperx_language,
+                device=args.whisperx_device,
+                model_name=args.whisperx_model,
+            )
+            if need_timestamps
+            else None
+        )
 
         # Parse text actions for pauses and pronunciation markup
         actions = parse_text_actions(args.text, markup_version=args.markup_version)
@@ -647,17 +1131,16 @@ def main():
             need_timestamps=need_timestamps,
             max_char_len=args.max_char_len,
             markup_version=args.markup_version,
-            boundary_silence=args.boundary_silence,
+            leading_silence=args.leading_silence,
+            trailing_silence=args.trailing_silence,
             connect_candidates=args.connect_candidates,
             connect_max_gap_ms=args.connect_max_gap_ms,
             connect_aligner_model=args.connect_aligner_model,
             connect_aligner_device=args.connect_aligner_device,
-            connect_debug_dir=resolve_connect_debug_dir(
-                args.output,
-                args.connect_debug_dir,
-            ),
+            connect_debug_dir=connect_debug_dir,
             connect_processing=args.connect_processing,
             connect_max_shorten_ms=args.connect_max_shorten_ms,
+            whisperx_aligner=whisperx_aligner,
         )
 
         print(f"\n>> Success! Audio saved to: {args.output}")

@@ -4,6 +4,9 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -22,10 +25,31 @@ audio_padding_stub.pad_waveform_boundaries = passthrough_padding
 sys.modules.setdefault("audio_padding", audio_padding_stub)
 
 import cli_v2
+from whisperx_alignment import AlignedCharacter
 
 
 class PreSynthesisSubtitleTests(unittest.TestCase):
     """Verify semantic subtitle splitting happens before synthesis."""
+
+    def test_summarizes_waveform_activity_for_timing_diagnostics(self) -> None:
+        """Report actual non-silent waveform bounds without changing the audio."""
+        import torch
+
+        waveform = torch.zeros(1, 100)
+        waveform[:, 20:80] = 0.5
+
+        summary = cli_v2.summarize_waveform_activity(waveform, 100)
+
+        self.assertEqual(100, summary.sample_count)
+        self.assertAlmostEqual(1.0, summary.duration_seconds)
+        self.assertAlmostEqual(0.5, summary.peak_amplitude)
+        self.assertAlmostEqual(0.005, summary.activity_threshold)
+        self.assertAlmostEqual(0.2, summary.active_start_seconds)
+        self.assertAlmostEqual(0.8, summary.active_end_seconds)
+        self.assertEqual(
+            "0.000100",
+            cli_v2._format_activity_debug_value(0.0001),
+        )
 
     def test_splits_course_script_before_synthesis(self) -> None:
         """Create readable synthesis units without estimating audio time."""
@@ -77,8 +101,146 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             [unit.synthesis_text for unit in units],
         )
 
-    def test_generates_pre_split_units_in_one_inference(self) -> None:
-        """Force readable segments through one context-preserving TTS call."""
+    def test_groups_continuous_units_into_one_generation_request(self) -> None:
+        """Keep subtitle units while merging a bounded group for one TTS request."""
+        units = cli_v2.split_text_for_synthesis(
+            "课程门户首页，十一个\x01[connect:登录\x01]接口，改为免登录接口。",
+            max_char_len=40,
+            markup_version="26071300",
+        )
+
+        groups = cli_v2.build_coherent_synthesis_groups(
+            units,
+            max_synthesis_chars=120,
+        )
+
+        self.assertEqual(1, len(groups))
+        self.assertEqual(
+            "课程门户首页，十一个登录接口，改为免登录接口。",
+            groups[0].segment.synthesis_text,
+        )
+        self.assertEqual(
+            ["课程门户首页，", "十一个登录接口，", "改为免登录接口。"],
+            [unit.subtitle_text for unit in groups[0].subtitle_units],
+        )
+        self.assertEqual(1, len(groups[0].segment.connect_spans))
+        self.assertEqual(
+            len("课程门户首页，十一个"),
+            groups[0].segment.connect_spans[0].start_char,
+        )
+
+    def test_groups_use_token_limit_for_synthesis_not_subtitle_length(self) -> None:
+        """Split generation groups by tokenizer tokens while keeping subtitles intact."""
+        units = cli_v2.split_text_for_synthesis(
+            "第一句。第二句。第三句。",
+            max_char_len=40,
+        )
+
+        class CharacterTokenizer:
+            """Use one token per character to make the boundary deterministic."""
+
+            def tokenize(self, text):
+                """Return one synthetic token for each character."""
+                return list(text)
+
+        groups = cli_v2.build_coherent_synthesis_groups(
+            units,
+            tokenizer=CharacterTokenizer(),
+            max_tokens=8,
+        )
+
+        self.assertEqual(
+            ["第一句。第二句。", "第三句。"],
+            [group.segment.synthesis_text for group in groups],
+        )
+
+
+    def test_whisperx_boundaries_preserve_raw_leading_time(self) -> None:
+        """Preserve the acoustic leading interval reported by WhisperX."""
+        groups = cli_v2.build_coherent_synthesis_groups(
+            cli_v2.split_text_for_synthesis("第一句。第二句。", 40),
+            max_synthesis_chars=120,
+        )
+
+        class OffsetFakeAligner:
+            """Return character timestamps with a measurable leading interval."""
+
+            def align(self, *_args):
+                """Return deterministic character timestamps from 0.3s to 1.7s."""
+                return (
+                    AlignedCharacter("第", 0.3, 0.5),
+                    AlignedCharacter("一", 0.5, 0.7),
+                    AlignedCharacter("句", 0.7, 0.9),
+                    AlignedCharacter("第", 1.1, 1.3),
+                    AlignedCharacter("二", 1.3, 1.5),
+                    AlignedCharacter("句", 1.5, 1.7),
+                )
+
+        captured = StringIO()
+        with redirect_stdout(captured):
+            subtitles = cli_v2.build_coherent_group_subtitles(
+                groups,
+                [{"start": 0.0, "end": 1.7}],
+                current_time=0.0,
+                generated_duration=1.7,
+                audio_path="generated.wav",
+                alignment_resolver=OffsetFakeAligner(),
+            )
+
+        self.assertEqual(
+            [
+                {"start": 0.3, "end": 0.9, "text": "第一句。"},
+                {"start": 1.1, "end": 1.7, "text": "第二句。"},
+            ],
+            subtitles,
+        )
+        diagnostic_output = captured.getvalue()
+        self.assertIn("[timing-debug] coherent_group=1", diagnostic_output)
+        self.assertIn("model_start=0.000 model_end=1.700", diagnostic_output)
+        self.assertIn("raw_first_start=0.300", diagnostic_output)
+        self.assertIn("leading_interval=0.300", diagnostic_output)
+        self.assertNotIn("normalization_applied", diagnostic_output)
+
+    def test_uses_whisperx_boundaries_for_a_continuous_group(self) -> None:
+        """Prefer external alignment timestamps over pronunciation-weight fallback."""
+        groups = cli_v2.build_coherent_synthesis_groups(
+            cli_v2.split_text_for_synthesis("第一句。第二句。", 40),
+            max_synthesis_chars=120,
+        )
+
+        class FakeAligner:
+            """Return known character boundaries without starting WhisperX."""
+
+            def align(self, *_args):
+                """Return four aligned Chinese character timestamps."""
+                return (
+                    AlignedCharacter("第", 0.0, 0.2),
+                    AlignedCharacter("一", 0.2, 0.4),
+                    AlignedCharacter("句", 0.4, 0.6),
+                    AlignedCharacter("第", 0.8, 1.0),
+                    AlignedCharacter("二", 1.0, 1.2),
+                    AlignedCharacter("句", 1.2, 1.4),
+                )
+
+        subtitles = cli_v2.build_coherent_group_subtitles(
+            groups,
+            [{"start": 0.0, "end": 1.5}],
+            current_time=0.0,
+            generated_duration=1.5,
+            audio_path="generated.wav",
+            alignment_resolver=FakeAligner(),
+        )
+
+        self.assertEqual(
+            [
+                {"start": 0.0, "end": 0.6, "text": "第一句。"},
+                {"start": 0.8, "end": 1.4, "text": "第二句。"},
+            ],
+            subtitles,
+        )
+
+    def test_generates_a_continuous_group_in_one_inference(self) -> None:
+        """Generate adjacent readable subtitles through one continuous TTS group."""
         inference_calls = []
 
         class FakeWaveform:
@@ -96,17 +258,12 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
                 inference_calls.append(kwargs)
                 forced_segments = kwargs.get("presegmented_segments")
                 if forced_segments:
-                    generated_frames[kwargs["output_path"]] = 22050 * 3.2
+                    generated_frames[kwargs["output_path"]] = 22050 * 3
                     return None, [
                         {
                             "start": 0.0,
-                            "end": 1.0,
+                            "end": 3.0,
                             "text": forced_segments[0].synthesis_text,
-                        },
-                        {
-                            "start": 1.2,
-                            "end": 3.2,
-                            "text": forced_segments[1].synthesis_text,
                         },
                     ]
                 generated_frames[kwargs["output_path"]] = 22050
@@ -134,10 +291,13 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         torchaudio_stub.load = load_waveform
         torchaudio_stub.save = save_waveform
 
+        captured = StringIO()
         with patch.dict(
             sys.modules,
             {"torch": torch_stub, "torchaudio": torchaudio_stub},
-        ), patch.object(cli_v2, "change_audio_speed", return_value=None):
+        ), patch.object(cli_v2, "change_audio_speed", return_value=None), redirect_stdout(
+            captured
+        ):
             timestamps = cli_v2.concatenate_audio_actions(
                 actions=[("text", "第一句。第二句。")],
                 tts=FakeTTS(),
@@ -149,12 +309,13 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
                 speed=1.0,
                 output_path="output.wav",
                 need_timestamps=True,
-                boundary_silence=0.0,
+                leading_silence=0.0,
+                trailing_silence=0.0,
             )
 
         self.assertEqual(1, len(inference_calls))
         self.assertEqual(
-            ["第一句。", "第二句。"],
+            ["第一句。第二句。"],
             [
                 segment.synthesis_text
                 for segment in inference_calls[0]["presegmented_segments"]
@@ -163,11 +324,16 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         self.assertIsNone(inference_calls[0]["connect_selector"])
         self.assertEqual(
             [
-                {"start": 0.0, "end": 1.0, "text": "第一句。"},
-                {"start": 1.2, "end": 3.2, "text": "第二句。"},
+                {"start": 0.0, "end": 1.5, "text": "第一句。"},
+                {"start": 1.5, "end": 3.0, "text": "第二句。"},
             ],
             timestamps,
         )
+        diagnostic_output = captured.getvalue()
+        self.assertIn("[timing-debug] output_before_padding", diagnostic_output)
+        self.assertIn("leading_silence=0.000 trailing_silence=0.000", diagnostic_output)
+        self.assertIn("[timing-debug] output_after_padding", diagnostic_output)
+        self.assertIn("leading_silence=0.000 trailing_silence=0.000", diagnostic_output)
 
     def test_passes_connect_constraints_and_selector_to_model(self) -> None:
         """Create a selector only for text that contains connect markup."""
@@ -210,7 +376,8 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
                 output_path="output.wav",
                 need_timestamps=True,
                 markup_version="26071300",
-                boundary_silence=0.0,
+                leading_silence=0.0,
+                trailing_silence=0.0,
                 connect_debug_dir="/tmp/output_connect_debug",
             )
 
@@ -232,6 +399,18 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             "/tmp/output_connect_debug",
             cli_v2.resolve_connect_debug_dir("/tmp/output.mp3", None),
         )
+
+    def test_allocates_new_connect_debug_directory_for_retry(self) -> None:
+        """Avoid reusing a partial debug tree left by an earlier execution."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir) / "output_connect_debug"
+            base.mkdir()
+            allocated = cli_v2.allocate_connect_debug_dir(str(base))
+            self.assertEqual(
+                str(Path(temp_dir) / "output_connect_debug_run_001"),
+                allocated,
+            )
+            self.assertFalse(Path(allocated).exists())
 
     def test_rejects_connect_debug_output_collision(self) -> None:
         """Protect official outputs from debug directory publication."""
@@ -294,6 +473,29 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         )
 
         self.assertIsNone(selector)
+
+
+
+    def test_splits_single_oversized_unit_exceeding_token_limit(self) -> None:
+        """Split a single oversized subtitle unit when it exceeds the token limit."""
+        units = cli_v2.split_text_for_synthesis(
+            "这是特别特别长的一句话，中间包含逗号，但是没有句号。",
+            max_char_len=100,
+        )
+
+        class CharacterTokenizer:
+            def tokenize(self, text):
+                return list(text)
+
+        groups = cli_v2.build_coherent_synthesis_groups(
+            units,
+            tokenizer=CharacterTokenizer(),
+            max_tokens=15,
+        )
+
+        self.assertGreater(len(groups), 1)
+        for group in groups:
+            self.assertLessEqual(len(group.segment.synthesis_text), 15)
 
 
 if __name__ == "__main__":

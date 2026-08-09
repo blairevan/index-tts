@@ -10,6 +10,8 @@ from audio_segment_regenerator import (
     ReplacementRequest,
     SubtitleItem,
     _save_debug_segment,
+    build_weighted_sentence_timings,
+    SentenceTiming,
     load_subtitles,
     parse_cli_timestamp,
     parse_replacements,
@@ -202,6 +204,18 @@ class TimelineTests(unittest.TestCase):
                 display_texts=["one", "two"],
             )
 
+    def test_weighted_timings_close_over_the_crossfade_window(self) -> None:
+        """Allocate multi-sentence fallback timing without overlapping source audio."""
+        timings = build_weighted_sentence_timings(
+            ["第一句。", "第二句！"],
+            generated_samples=1000,
+            left_overlap_samples=15,
+            right_overlap_samples=15,
+        )
+        self.assertEqual(15, timings[0].start_sample)
+        self.assertEqual(985, timings[-1].end_sample)
+        self.assertEqual(timings[0].end_sample, timings[1].start_sample)
+
 
 class CliModeTests(unittest.TestCase):
     """Verify full synthesis and regeneration mode selection."""
@@ -373,12 +387,12 @@ class AudioRegenerationTests(unittest.TestCase):
             payload = json.loads(output_json.read_text(encoding="utf-8"))
             self.assertTrue(output_audio.is_file())
             self.assertEqual(source_audio_bytes, source_audio.read_bytes())
-            self.assertAlmostEqual(5.0, result.total_seconds, delta=0.1)
+            self.assertAlmostEqual(4.985, result.total_seconds, delta=0.02)
             self.assertEqual(16000, payload["sample_rate"])
             self.assertEqual("new", payload["sentences"][0]["text"])
-            self.assertAlmostEqual(2.0, payload["sentences"][1]["start"], places=3)
+            self.assertAlmostEqual(1.985, payload["sentences"][1]["start"], places=3)
             self.assertIn(
-                "00:00:02,000 --> 00:00:05,000",
+                "00:00:01,985 --> 00:00:04,985",
                 output_srt.read_text(encoding="utf-8"),
             )
 
@@ -424,6 +438,107 @@ class AudioRegenerationTests(unittest.TestCase):
                 )
             self.assertFalse(output_audio.exists())
             self.assertFalse(output_srt.exists())
+
+    def test_multi_sentence_group_uses_one_clip_and_weighted_sentence_boundaries(self) -> None:
+        """Replace two source subtitles with one continuous generated group."""
+        import torch
+        import torchaudio
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_audio = Path(temp_dir) / "source.mp3"
+            source_subtitle = Path(temp_dir) / "source.srt"
+            output_audio = Path(temp_dir) / "output.mp3"
+            output_srt = Path(temp_dir) / "output.srt"
+            torchaudio.save(
+                str(source_audio), torch.zeros(1, 16000 * 4), 16000
+            )
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n旧一。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧二。\n\n"
+                "3\n00:00:02,000 --> 00:00:04,000\n尾部。\n",
+                encoding="utf-8",
+            )
+            calls: list[str] = []
+
+            def fake_segment_generator(
+                request: ReplacementRequest, output_path: str
+            ) -> None:
+                """Write one continuous clip for the complete source group."""
+                calls.append(request.text)
+                torchaudio.save(
+                    output_path, torch.ones(1, 16000 * 2) * 0.01, 16000
+                )
+
+            regenerate_audio_segments(
+                options=RegenerationOptions(
+                    source_audio=str(source_audio),
+                    source_subtitle=str(source_subtitle),
+                    output_audio=str(output_audio),
+                    output_srt=str(output_srt),
+                    output_json=None,
+                ),
+                requests=[ReplacementRequest(0.0, 2.0, "新一。新二。", 1.0)],
+                segment_generator=fake_segment_generator,
+                subtitle_cleaner=self.cleaner,
+            )
+            self.assertEqual(["新一。新二。"], calls)
+            output_text = output_srt.read_text(encoding="utf-8")
+            self.assertIn("新一。", output_text)
+            self.assertIn("新二。", output_text)
+            self.assertIn("00:00:01,985 --> 00:00:03,985", output_text)
+
+    def test_alignment_resolver_can_supply_multi_sentence_boundaries(self) -> None:
+        """Use an injected alignment result while retaining overlap-window clipping."""
+        import torch
+        import torchaudio
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_audio = Path(temp_dir) / "source.mp3"
+            source_subtitle = Path(temp_dir) / "source.srt"
+            output_audio = Path(temp_dir) / "output.mp3"
+            output_json = Path(temp_dir) / "output.json"
+            torchaudio.save(str(source_audio), torch.zeros(1, 32000), 16000)
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n旧一。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧二。\n",
+                encoding="utf-8",
+            )
+
+            def fake_generator(request: ReplacementRequest, output_path: str) -> None:
+                """Write a deterministic replacement group."""
+                del request
+                torchaudio.save(output_path, torch.ones(1, 32000) * 0.01, 16000)
+
+            def resolver(
+                text: str,
+                sentence_texts: list[str] | tuple[str, ...],
+                generated_samples: int,
+                sample_rate: int,
+            ) -> list[SentenceTiming]:
+                """Return two deliberately uneven aligned sentence spans."""
+                self.assertEqual("新一。新二。", text)
+                self.assertEqual(2, len(sentence_texts))
+                self.assertEqual(32000, generated_samples)
+                self.assertEqual(16000, sample_rate)
+                return [SentenceTiming(0, 12000), SentenceTiming(12000, 32000)]
+
+            regenerate_audio_segments(
+                options=RegenerationOptions(
+                    source_audio=str(source_audio),
+                    source_subtitle=str(source_subtitle),
+                    output_audio=str(output_audio),
+                    output_srt=None,
+                    output_json=str(output_json),
+                ),
+                requests=[ReplacementRequest(0.0, 2.0, "新一。新二。", 1.0)],
+                segment_generator=fake_generator,
+                subtitle_cleaner=self.cleaner,
+                alignment_resolver=resolver,
+            )
+            metadata = json.loads(output_json.read_text(encoding="utf-8"))[
+                "regeneration_groups"
+            ][0]
+            self.assertEqual("whisperx_alignment", metadata["timing_method"])
 
 
 if __name__ == "__main__":

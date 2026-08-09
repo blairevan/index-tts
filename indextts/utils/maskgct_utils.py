@@ -85,8 +85,17 @@ class JsonHParams:
 
 
 def build_semantic_model(path_='./models/tts/maskgct/ckpt/wav2vec2bert_stats.pt'):
-    semantic_model = Wav2Vec2BertModel.from_pretrained("facebook/w2v-bert-2.0")
+    try:
+        semantic_model = Wav2Vec2BertModel.from_pretrained("facebook/w2v-bert-2.0", local_files_only=True)
+    except Exception as e:
+        raise FileNotFoundError(
+            f">> [错误] 本地模型 facebook/w2v-bert-2.0 未找到！\n"
+            f">> 错误详情: {e}\n"
+            f">> 默认强制离线运行，禁止联网请求。请先手动下载该模型保存至本地缓存后重试。"
+        ) from e
     semantic_model.eval()
+    if not os.path.exists(path_):
+        raise FileNotFoundError(f">> [错误] 本地统计文件不存在: {path_}")
     stat_mean_var = torch.load(path_)
     semantic_mean = stat_mean_var["mean"]
     semantic_std = torch.sqrt(stat_mean_var["var"])

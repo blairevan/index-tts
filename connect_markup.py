@@ -401,11 +401,20 @@ def split_forced_segments(
     tokens = _tokenize(text, markup_version)
     clauses: list[list[_MarkupToken]] = []
     current_clause: list[_MarkupToken] = []
+    pending_boundary = False
+    _CLOSING_PUNCT = {"\"", "'", "”", "’", ")", "]", "}", "》", ">", "」", "』"}
+    
     for token in tokens:
+        if pending_boundary and token.raw_text not in _BOUNDARY_TOKENS and token.raw_text not in _CLOSING_PUNCT:
+            if current_clause:
+                clauses.append(current_clause)
+            current_clause = []
+            pending_boundary = False
+            
         current_clause.append(token)
         if token.raw_text in _BOUNDARY_TOKENS:
-            clauses.append(current_clause)
-            current_clause = []
+            pending_boundary = True
+            
     if current_clause:
         clauses.append(current_clause)
 
@@ -418,23 +427,23 @@ def split_forced_segments(
             if token_length > max_char_len and "|" in token.raw_text:
                 sub_tokens = _split_replace_token_by_sentences(token, max_char_len)
                 if len(sub_tokens) > 1:
-                    for sub_token in sub_tokens:
-                        sub_length = len(sub_token.subtitle_text.strip())
-                        if (
-                            current_tokens
-                            and current_length + sub_length > max_char_len
-                        ):
-                            segment_tokens.append(current_tokens)
-                            current_tokens = []
-                            current_length = 0
-                        current_tokens.append(sub_token)
-                        current_length += sub_length
-                    if current_tokens:
-                        segment_tokens.append(current_tokens)
-                        current_tokens = []
-                        current_length = 0
-                    continue
-            if len(token.synthesis_text) > max_char_len * 3:
+                   for sub_token in sub_tokens:
+                       sub_length = len(sub_token.subtitle_text.strip())
+                       if (
+                           current_tokens
+                           and current_length + sub_length > max_char_len
+                       ):
+                           segment_tokens.append(current_tokens)
+                           current_tokens = []
+                           current_length = 0
+                       current_tokens.append(sub_token)
+                       current_length += sub_length
+                   if current_tokens:
+                       segment_tokens.append(current_tokens)
+                       current_tokens = []
+                       current_length = 0
+                   continue
+            if len(token.synthesis_text) > max_char_len:
                 sub_tokens = _split_oversized_token(token, max_char_len)
                 if len(sub_tokens) > 1:
                     for sub_token in sub_tokens:

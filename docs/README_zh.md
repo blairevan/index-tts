@@ -336,6 +336,7 @@ tts.infer(voice, text, 'gen.wav')
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-08-08 | 拆分边界静音控制，移除 `--boundary_silence` 并不做向下兼容；改用 `--leading_silence`（开篇静音，默认 300 毫秒）与 `--trailing_silence`（结尾静音，默认 300 毫秒）分别控制音频首尾静音时长。同时支持 `--subtitle_offset` 毫秒级字幕时间偏移校准。 |
 | 2026-08-02 | `connect` 默认增加保守波形处理：三个候选分别只在标签内部已对齐的连续低能量区缩短停顿，处理版重新对齐并复检；不安全时回退原版，最终字幕按选中波形的实际采样数计时。 |
 | 2026-08-02 | 修正 `connect` 合格策略：`fa-zh` token 间隔默认只用于候选相对排序，不再用未经标定的 `80ms` 绝对值误杀全部候选；显式传入 `--connect_max_gap_ms` 时才启用硬 SLA。 |
 | 2026-08-02 | `connect` 改为真实声学候选择优：仅含标记的 segment 生成三候选，使用 FunASR `fa-zh` 字级对齐按最终语速评分；全部不合格时失败并保留调试证据。 |
@@ -368,6 +369,9 @@ uv run python cli_v2.py \
 - `--output`：新 MP3，局部重新生成模式下必须使用 `.mp3` 扩展名。
 - `--srt`、`--json_subtitle`：至少指定一个，可同时输出。
 - `--debug_segments_dir`：调试目录，默认自动使用与输出音频同目录的 `<输出文件名>_debug_segments/`；保存每个 TTS 替换片段和最终拼接前所有 source/replacement piece 的 WAV 与 JSON 元数据。显式传参可覆盖默认目录。
+- `--leading_silence`：在生成音频的开头填充指定毫秒数的绝对无声静音（默认 `300` 毫秒），首句字幕起点会相应向后顺延。
+- `--trailing_silence`：在生成音频的结尾填充指定毫秒数的绝对无声静音（默认 `300` 毫秒），不改变字幕起止时间。
+- `--subtitle_offset`：字幕时间偏移量（毫秒，默认 `auto`）。当为 `auto` 时，会自动捕捉首个音频切片真实发音起点 `active_start` 并在生成字幕时完成毫秒级自动回挪补偿（第一句字幕起点保留不变，第一句终点及后续所有字幕起止时间统一扣减），用于抵消 CTC 强制对齐模型的系统性滞后延迟。
 - `--speed`：仅用于原有整段合成模式；局部重合成从每个片段读取 `speechSpeed`。
 - `--voice`、`--emo`、`--alpha`、`--emo_text`、`--max_tokens` 和 `--markup_version`：沿用现有含义，仅作用于新片段。
 - `--max_char_len`：只控制生成前字幕语义单元的最大显示长度；所有单元在一次 IndexTTS 任务中作为强制 segments 生成，字幕使用模型返回的真实 segment 时间戳，不参与生成后时间拆分。

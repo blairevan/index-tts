@@ -1,0 +1,84 @@
+"""Tests for isolated WhisperX alignment diagnostics."""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+from whisperx_alignment import WhisperXAligner
+
+
+class WhisperXAlignmentDiagnosticsTests(unittest.TestCase):
+    """Verify alignment logs expose the raw acoustic time axis."""
+
+    def test_logs_request_and_raw_character_boundaries(self) -> None:
+        """Log the exact alignment window and returned first/last characters."""
+        aligner = WhisperXAligner(language="zh", device="cuda")
+
+        def write_alignment_output(command, **_kwargs) -> subprocess.CompletedProcess:
+            """Write deterministic character alignment output for the wrapper."""
+            output_path = Path(command[command.index("--output") + 1])
+            output_path.write_text(
+                json.dumps(
+                    {
+                        "segments": [
+                            {
+                                "chars": [
+                                    {"char": "第", "start": 0.3, "end": 0.5},
+                                    {"char": "一", "start": 0.5, "end": 0.7},
+                                ]
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(command, 0)
+
+        captured = StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            tempfile,
+            "TemporaryDirectory",
+            return_value=_StaticTemporaryDirectory(temp_dir),
+        ), patch.object(subprocess, "run", side_effect=write_alignment_output), redirect_stdout(
+            captured
+        ):
+            characters = aligner.align(
+                "generated.wav",
+                "第一",
+                0.0,
+                1.0,
+            )
+
+        self.assertEqual(2, len(characters))
+        diagnostic_output = captured.getvalue()
+        self.assertIn("[timing-debug] whisperx_request", diagnostic_output)
+        self.assertIn("start=0.000 end=1.000", diagnostic_output)
+        self.assertIn("[timing-debug] whisperx_response", diagnostic_output)
+        self.assertIn("first_char='第' first_start=0.300", diagnostic_output)
+        self.assertIn("last_char='一' last_start=0.500", diagnostic_output)
+        self.assertIn("last_end=0.700", diagnostic_output)
+
+
+class _StaticTemporaryDirectory:
+    """Expose one existing directory through the TemporaryDirectory protocol."""
+
+    def __init__(self, path: str) -> None:
+        """Store the directory path returned by the context manager."""
+        self.path = path
+
+    def __enter__(self) -> str:
+        """Return the existing directory without creating another one."""
+        return self.path
+
+    def __exit__(self, *_args) -> None:
+        """Leave cleanup to the outer real TemporaryDirectory."""
+
+
+if __name__ == "__main__":
+    unittest.main()
