@@ -1180,7 +1180,7 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
         "--connect_aligner_model",
         type=str,
         default=os.environ.get("CONNECT_ALIGNER_MODEL", config.funasr.model),
-        help="FunASR timestamp model name or local path",
+        help="Path to a local FunASR timestamp model snapshot",
     )
     parser.add_argument(
         "--connect_aligner_device",
