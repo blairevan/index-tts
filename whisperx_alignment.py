@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -20,16 +21,48 @@ class AlignedCharacter:
 
 
 class WhisperXAligner:
-    """Run a fixed WhisperX version in its own uv environment."""
+    """Run alignment with a fixed interpreter from a prepared local runtime."""
 
     def __init__(
-        self, language: str, device: str, model_name: str | None = None
+        self,
+        runtime_dir: str | Path,
+        language: str,
+        device: str,
+        model_name: str,
     ) -> None:
         """Store explicit language and device settings without loading a model."""
+        self.runtime_dir = Path(runtime_dir).expanduser().resolve()
         self.language = language
         self.device = device
-        self.model_name = model_name
-        self.runtime_dir = Path(__file__).resolve().parents[1] / "whisperx"
+        self.model_name = str(Path(model_name).expanduser().resolve())
+
+    def _resolve_runtime_command(self) -> tuple[Path, Path]:
+        """Validate offline runtime components and return interpreter and script."""
+        interpreter = (
+            self.runtime_dir / ".venv" / "Scripts" / "python.exe"
+            if os.name == "nt"
+            else self.runtime_dir / ".venv" / "bin" / "python"
+        )
+        align_script = self.runtime_dir / "align.py"
+        model_dir = Path(self.model_name)
+        missing: list[str] = []
+        if not self.runtime_dir.is_dir():
+            missing.append(f"运行目录 {self.runtime_dir}")
+        if not interpreter.is_file() or (
+            os.name != "nt" and not os.access(interpreter, os.X_OK)
+        ):
+            missing.append(f"解释器 {interpreter}")
+        if not align_script.is_file():
+            missing.append(f"脚本 {align_script}")
+        if not model_dir.is_dir():
+            missing.append(f"模型目录 {model_dir}")
+        if missing:
+            details = "、".join(missing)
+            raise RuntimeError(
+                f"WhisperX 离线运行组件缺失：{details}。"
+                "请联网时手动完成运行环境安装和模型下载，再离线重试。"
+            )
+        return interpreter, align_script
 
     def align(
         self,
@@ -41,6 +74,7 @@ class WhisperXAligner:
         """Return WhisperX character timings for one known transcript interval."""
         if not text.strip():
             raise ValueError("WhisperX alignment text must not be blank.")
+        interpreter, align_script = self._resolve_runtime_command()
         print(
             f">> [timing-debug] whisperx_request "
             f"audio={audio_path} start={start:.3f} end={end:.3f} "
@@ -50,12 +84,8 @@ class WhisperXAligner:
         with tempfile.TemporaryDirectory(prefix="indextts-whisperx-") as temp_dir:
             output_path = Path(temp_dir) / "alignment.json"
             command = [
-                "uv",
-                "run",
-                "--project",
-                str(self.runtime_dir),
-                "python",
-                str(self.runtime_dir / "align.py"),
+                str(interpreter),
+                str(align_script),
                 "--audio",
                 audio_path,
                 "--text",
@@ -65,7 +95,7 @@ class WhisperXAligner:
                 "--device",
                 self.device,
                 "--model-name",
-                self.model_name or "",
+                self.model_name,
                 "--start",
                 str(start),
                 "--end",
@@ -73,9 +103,6 @@ class WhisperXAligner:
                 "--output",
                 str(output_path),
             ]
-            if self.model_name is None:
-                command.remove("")
-                command.remove("--model-name")
             try:
                 subprocess.run(command, check=True, capture_output=True, text=True)
             except subprocess.CalledProcessError as e:

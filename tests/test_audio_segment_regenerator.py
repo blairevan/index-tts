@@ -239,6 +239,7 @@ class TimelineTests(unittest.TestCase):
         generated = GeneratedReplacementSet(
             waveforms=(torch.ones(1, sample_rate), torch.ones(1, sample_rate)),
             sentence_texts=(("新一。",), ("新二。",)),
+            segment_paths=("replacement_1.wav", "replacement_2.wav"),
         )
         assembly = _build_splice_assembly(
             torch.zeros(1, sample_rate * 4),
@@ -512,12 +513,14 @@ class AudioRegenerationTests(unittest.TestCase):
                 )
 
             def failing_resolver(
+                segment_path: str,
                 text: str,
                 sentence_texts: list[str] | tuple[str, ...],
                 generated_samples: int,
                 sample_rate: int,
             ) -> list[SentenceTiming]:
                 """Force the weighted fallback used when WhisperX cannot align."""
+                self.assertTrue(Path(segment_path).is_file())
                 del text, sentence_texts, generated_samples, sample_rate
                 raise RuntimeError("synthetic alignment failure")
 
@@ -731,12 +734,15 @@ class AudioRegenerationTests(unittest.TestCase):
                 torchaudio.save(output_path, torch.ones(1, 32000) * 0.01, 16000)
 
             def resolver(
+                segment_path: str,
                 text: str,
                 sentence_texts: list[str] | tuple[str, ...],
                 generated_samples: int,
                 sample_rate: int,
             ) -> list[SentenceTiming]:
                 """Return two deliberately uneven aligned sentence spans."""
+                self.assertTrue(Path(segment_path).is_file())
+                self.assertEqual("replacement_1.wav", Path(segment_path).name)
                 self.assertEqual("新一。新二。", text)
                 self.assertEqual(2, len(sentence_texts))
                 self.assertEqual(32000, generated_samples)
@@ -760,6 +766,58 @@ class AudioRegenerationTests(unittest.TestCase):
                 "regeneration_groups"
             ][0]
             self.assertEqual("whisperx_alignment", metadata["timing_method"])
+
+    def test_generated_replacement_set_rejects_mismatched_segment_paths(self) -> None:
+        """Require one retained WAV path for each replacement waveform."""
+        import torch
+
+        with self.assertRaisesRegex(ValueError, "segment path"):
+            GeneratedReplacementSet(
+                waveforms=(torch.ones(1, 10),),
+                sentence_texts=(("新句。",),),
+                segment_paths=(),
+            )
+
+    def test_alignment_resolver_type_error_is_not_silently_swallowed(self) -> None:
+        """Let programming errors escape instead of using timing fallback."""
+        import torch
+        import torchaudio
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_audio = Path(temp_dir) / "source.mp3"
+            source_subtitle = Path(temp_dir) / "source.srt"
+            output_audio = Path(temp_dir) / "output.mp3"
+            torchaudio.save(str(source_audio), torch.zeros(1, 32000), 16000)
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n旧一。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧二。\n",
+                encoding="utf-8",
+            )
+
+            def generator(_request: ReplacementRequest, output_path: str) -> None:
+                """Write a deterministic multi-sentence replacement."""
+                torchaudio.save(output_path, torch.ones(1, 32000), 16000)
+
+            def broken_resolver(*_args) -> list[SentenceTiming]:
+                """Represent a programming error that must remain visible."""
+                raise TypeError("resolver signature bug")
+
+            with self.assertRaisesRegex(TypeError, "resolver signature bug"):
+                regenerate_audio_segments(
+                    options=RegenerationOptions(
+                        source_audio=str(source_audio),
+                        source_subtitle=str(source_subtitle),
+                        output_audio=str(output_audio),
+                        output_srt=str(Path(temp_dir) / "output.srt"),
+                        output_json=None,
+                    ),
+                    requests=[
+                        ReplacementRequest(0.0, 2.0, "新一。新二。", 1.0)
+                    ],
+                    segment_generator=generator,
+                    subtitle_cleaner=self.cleaner,
+                    alignment_resolver=broken_resolver,
+                )
 
 
 if __name__ == "__main__":

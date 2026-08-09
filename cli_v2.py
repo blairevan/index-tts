@@ -1145,8 +1145,11 @@ def preload_runtime_config(argv: Sequence[str] | None) -> RuntimeConfig:
         default=DEFAULT_RUNTIME_CONFIG_PATH,
     )
     pre_args, _ = pre_parser.parse_known_args(argv)
-    config = load_runtime_config(pre_args.runtime_config)
-    apply_offline_environment(config)
+    try:
+        config = load_runtime_config(pre_args.runtime_config)
+        apply_offline_environment(config)
+    except (OSError, ValueError) as exc:
+        pre_parser.error(f"运行时配置错误：{exc}")
     return config
 
 
@@ -1196,6 +1199,14 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
     )
     parser.add_argument("--connect_debug_dir", type=str, default=None, help="Connect candidate debug directory (default: output_stem_connect_debug)")
     parser.add_argument("--subtitle_offset", type=str, default="auto", help="Offset for subtitle times in milliseconds (float or \"auto\" to dynamically use active_start). Helps compensate for CTC alignment delays.")
+    parser.add_argument(
+        "--whisperx_runtime_dir",
+        type=str,
+        default=os.environ.get(
+            "WHISPERX_RUNTIME_DIR", str(config.whisperx.runtime_dir)
+        ),
+        help="Prepared WhisperX runtime directory with a fixed local interpreter",
+    )
     parser.add_argument(
         "--whisperx_language",
         type=str,
@@ -1278,6 +1289,7 @@ def run_synthesis_mode(
     need_timestamps = bool(args.srt or args.json_subtitle)
     whisperx_aligner = (
         WhisperXAligner(
+            runtime_dir=args.whisperx_runtime_dir,
             language=args.whisperx_language,
             device=args.whisperx_device,
             model_name=args.whisperx_model,
@@ -1464,6 +1476,7 @@ def run_regeneration_mode(
     need_timestamps = bool(args.srt or args.json_subtitle)
     whisperx_aligner = (
         WhisperXAligner(
+            runtime_dir=args.whisperx_runtime_dir,
             language=args.whisperx_language,
             device=args.whisperx_device,
             model_name=args.whisperx_model,

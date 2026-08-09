@@ -21,6 +21,7 @@ class HuggingFaceRuntimeConfig:
 class WhisperXRuntimeConfig:
     """Configure the local WhisperX model and execution device."""
 
+    runtime_dir: Path
     model_dir: Path
     language: str
     device: str
@@ -129,8 +130,15 @@ def _parse_whisperx(value: object, source_path: Path) -> WhisperXRuntimeConfig:
     """Parse the WhisperX configuration section."""
     section = "whisperx"
     mapping = _require_mapping(value, section)
-    _require_exact_keys(mapping, {"model_dir", "language", "device"}, section)
+    _require_exact_keys(
+        mapping,
+        {"runtime_dir", "model_dir", "language", "device"},
+        section,
+    )
     return WhisperXRuntimeConfig(
+        runtime_dir=_resolve_path(
+            mapping["runtime_dir"], source_path, section, "runtime_dir"
+        ),
         model_dir=_resolve_path(mapping["model_dir"], source_path, section, "model_dir"),
         language=_require_string(mapping["language"], section, "language"),
         device=_require_device(mapping["device"], section),
@@ -221,9 +229,10 @@ def apply_offline_environment(config: RuntimeConfig) -> None:
     """Apply strict offline environment variables for one runtime config."""
     if not config.huggingface.offline:
         raise ValueError("huggingface.offline 必须为 true，以启用严格离线模式")
+    if not os.environ.get("HF_HUB_CACHE"):
+        os.environ["HF_HUB_CACHE"] = str(config.huggingface.cache_dir)
     os.environ.update(
         {
-            "HF_HUB_CACHE": str(config.huggingface.cache_dir),
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "HF_DATASETS_OFFLINE": "1",

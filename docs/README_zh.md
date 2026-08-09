@@ -340,30 +340,36 @@ huggingface:
   offline: true
 
 whisperx:
+  runtime_dir: ../../whisperx
   model_dir: ../checkpoints/whisperx/zh
   language: zh
   device: cuda
 
 funasr:
-  model: fa-zh
+  model: ../checkpoints/funasr/fa-zh
   model_revision: v2.0.4
   device: cpu
 ```
 
-`huggingface.cache_dir` 和 `whisperx.model_dir` 的相对路径都相对于 YAML 文件所在目录解析，与启动命令的当前目录无关。`funasr.model` 仅在值为当前运行平台的绝对路径、以 `~` 开头，或使用显式相对前缀时按本地路径解析；POSIX 使用 `./`、`../`，Windows 使用平台支持的 `.\`、`..\`（以及其原生允许的替代分隔符）。显式相对路径以 YAML 文件目录为基准，非当前平台的分隔符不会被强行解释成本地路径。`fa-zh`、`iic/speech_timestamp_prediction-v1-16k-offline` 这类裸模型 ID（包括带 `/` 的命名空间 ID）原样保留。`huggingface.offline` 必须为 `true`；启动时会设置 Hugging Face、Transformers 和 Datasets 的离线变量，模型加载也使用本地文件模式。所需文件不存在或缓存不完整时，程序会直接给出人工下载提示，不会在运行期联网补齐；请先把提示中的模型文件下载到配置的本地目录或缓存后重试。
+`huggingface.cache_dir`、`whisperx.runtime_dir`、`whisperx.model_dir` 和显式相对的 `funasr.model` 都相对于 YAML 文件所在目录解析，与启动命令的当前目录无关。`huggingface.offline` 必须为 `true`；启动时强制把 Hugging Face、Transformers 和 Datasets 离线变量设为 `1`。已有的非空 `HF_HUB_CACHE` 优先于 YAML，环境变量缺失或为空时才使用 `huggingface.cache_dir`，其他环境变量保持不变。
+
+WhisperX 不会在推理时执行普通 `uv run`。它固定调用 `whisperx.runtime_dir` 内的解释器（POSIX 为 `.venv/bin/python`，Windows 为 `.venv/Scripts/python.exe`）运行同目录的 `align.py`，并只使用 `whisperx.model_dir` 指向的本地模型。运行目录、解释器、脚本或模型目录缺失时，程序会在启动子进程前给出中文提示；请在联网环境中手动完成 WhisperX 环境安装和模型下载，再离线重试。
+
+FunASR 只接受显式本地目录，不接受 `fa-zh` 或命名空间模型 ID。快照必须同时包含 `model.pt`，以及 `configuration.json` 或 `config.yaml` 中至少一个配置文件。目录不存在或快照不完整时会在导入 FunASR、构造 `AutoModel` 前失败，并显示解析后的路径和人工下载提示；无 `connect` 的任务仍不会验证或导入 FunASR。
 
 以下对齐参数遵循 **CLI 显式参数 > 环境变量 > YAML** 的优先级：
 
 | CLI 参数 | 环境变量 | YAML 字段 |
 |---|---|---|
 | `--whisperx_model` | `WHISPERX_MODEL` | `whisperx.model_dir` |
+| `--whisperx_runtime_dir` | `WHISPERX_RUNTIME_DIR` | `whisperx.runtime_dir` |
 | `--whisperx_language` | `WHISPERX_LANGUAGE` | `whisperx.language` |
 | `--whisperx_device` | `WHISPERX_DEVICE` | `whisperx.device` |
 | `--connect_aligner_model` | `CONNECT_ALIGNER_MODEL` | `funasr.model` |
 | `--connect_aligner_revision` | `CONNECT_ALIGNER_REVISION` | `funasr.model_revision` |
 | `--connect_aligner_device` | `CONNECT_ALIGNER_DEVICE` | `funasr.device` |
 
-FunASR 的 `model_revision` 会原样传入时间戳模型初始化，用于固定模型版本。`disable_update=True` 只禁止自动更新，不代表模型 ID 一定不会触发首次下载；需要严格离线部署时，应预先下载对应 revision，并把 `funasr.model` 配成该本地目录。
+FunASR 的 `model_revision` 会原样传入时间戳模型初始化，用于固定模型版本；设备保持为 CPU，运行时使用 `disable_update=True`。必须事先下载完整 revision，并把 `funasr.model` 配成该本地目录，不存在模型 ID 回退。
 
 ## CLI 局部重新生成音频片段
 
@@ -416,7 +422,7 @@ uv run python cli_v2.py \
 - `--max_char_len`：只控制生成前字幕语义单元的最大显示长度；所有单元在一次 IndexTTS 任务中作为强制 segments 生成，字幕使用模型返回的真实 segment 时间戳，不参与生成后时间拆分。
 - `--connect_candidates`：每个含 `connect` 的强制 segment 生成的候选数量，范围 `1` 至 `5`，默认 `3`；无 `connect` 时仍只生成一次。
 - `--connect_max_gap_ms`：可选的标签内部最大感知字间停顿硬 SLA。默认不设置，仅按整段 `--speed` 或当前替换片段的 `speechSpeed` 折算结果对候选排序；只有业务已用真实样本标定阈值时才建议传入。
-- `--connect_aligner_model`：FunASR 时间戳模型，默认读取环境变量或 YAML，生产环境可传预下载的本地模型目录。
+- `--connect_aligner_model`：FunASR 时间戳模型的显式本地目录，默认读取环境变量或 YAML；模型 ID 会被拒绝。
 - `--connect_aligner_revision`：FunASR 模型 revision，默认读取环境变量或 YAML，用于固定本地缓存版本。
 - `--connect_aligner_device`：默认读取环境变量或 YAML；首版只支持 `cpu`，避免与 IndexTTS 争用 GPU。
 - `--connect_debug_dir`：含 `connect` 标记时默认使用 `<输出文件名>_connect_debug/`，保存每个候选 WAV、对齐 JSON 和最终 `selection.json`；局部替换时按 `replacement_XXX/action_XXX/segment_XXX/` 隔离。输入不含 `connect` 标记时不会创建、清空或写入该目录，即使显式传入路径也保持原样。
@@ -450,20 +456,21 @@ uv run python -m py_compile cli_v2.py indextts/infer_v2.py audio_segment_regener
 
 预期结果：测试全部显示 `OK`，`py_compile` 无输出且退出码为 `0`。
 
-预热并检查 `fa-zh` 模型：
+联网准备阶段下载完整 `fa-zh` 快照后，确认目标目录至少存在以下文件：
 
 ```bash
-uv run python -c 'from funasr import AutoModel; m=AutoModel(model="fa-zh", model_revision="v2.0.4", device="cpu"); print(m.model_path)'
+test -f checkpoints/funasr/fa-zh/model.pt
+test -f checkpoints/funasr/fa-zh/configuration.json || test -f checkpoints/funasr/fa-zh/config.yaml
 ```
 
-部署时记录输出的本地目录，并可通过 `--connect_aligner_model` 显式传入。运行期使用 `disable_update=True`，不会主动更新模型。
+离线部署时将该目录写入 YAML 或通过 `--connect_aligner_model` 显式传入。运行期只会使用这个已验证的本地目录，不会回退到模型 ID。
 
 模型信息：[iic/speech_timestamp_prediction-v1-16k-offline](https://modelscope.cn/models/iic/speech_timestamp_prediction-v1-16k-offline)（Apache License 2.0）。适配器会把对齐文稿转换成空格分隔的 CJK token，并严格要求返回的毫秒时间戳数量、顺序与 token 一致。
 
-服务器可使用模型自带样例做离线烟测：
+服务器可使用模型自带样例和项目固定解释器做离线烟测：
 
 ```bash
-uv run python -c 'from funasr import AutoModel; m=AutoModel(model="fa-zh", model_revision="v2.0.4", device="cpu", disable_update=True); print(m.generate(input=(f"{m.model_path}/example/asr_example.wav", f"{m.model_path}/example/text.txt"), data_type=("sound", "text")))'
+.venv/bin/python -c 'from funasr import AutoModel; p="checkpoints/funasr/fa-zh"; m=AutoModel(model=p, model_path=p, model_revision="v2.0.4", device="cpu", disable_update=True); print(m.generate(input=(f"{p}/example/asr_example.wav", f"{p}/example/text.txt"), data_type=("sound", "text")))'
 ```
 
 ### 服务器 GPU 手工烟测

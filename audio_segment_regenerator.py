@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -77,6 +78,23 @@ class GeneratedReplacementSet:
 
     waveforms: tuple[torch.Tensor, ...]
     sentence_texts: tuple[tuple[str, ...], ...]
+    segment_paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """Require one typed sentence group and WAV path per waveform."""
+        if not all(
+            isinstance(value, tuple)
+            for value in (self.waveforms, self.sentence_texts, self.segment_paths)
+        ):
+            raise TypeError("Generated replacement collections must be tuples.")
+        if not (
+            len(self.waveforms)
+            == len(self.sentence_texts)
+            == len(self.segment_paths)
+        ):
+            raise ValueError(
+                "Each generated waveform must have one sentence group and segment path."
+            )
 
 
 @dataclass(frozen=True)
@@ -100,7 +118,7 @@ class SentenceTiming:
 
 
 AlignmentResolver = Callable[
-    [str, Sequence[str], int, int], Sequence[SentenceTiming]
+    [str, str, Sequence[str], int, int], Sequence[SentenceTiming]
 ]
 
 
@@ -644,9 +662,11 @@ def _generate_replacement_waveforms(
 
     generated_waveforms: list[torch.Tensor] = []
     group_sentence_texts: list[tuple[str, ...]] = []
+    segment_paths: list[str] = []
     for index, request in enumerate(requests, 1):
         segment_path = os.path.join(temp_dir, f"replacement_{index}.wav")
         segment_generator(request, segment_path)
+        segment_paths.append(segment_path)
         _save_debug_segment(options, index, request, segment_path)
         generated_waveform, generated_sample_rate = torchaudio.load(segment_path)
         normalized = _normalize_generated_waveform(
@@ -669,6 +689,7 @@ def _generate_replacement_waveforms(
     return GeneratedReplacementSet(
         waveforms=tuple(generated_waveforms),
         sentence_texts=tuple(group_sentence_texts),
+        segment_paths=tuple(segment_paths),
     )
 
 
@@ -790,7 +811,10 @@ def _rebuild_regeneration_subtitles(
         if alignment_resolver is not None and len(sentence_texts) > 1:
             try:
                 candidate_timings = alignment_resolver(
-                    request.text,
+                    generated.segment_paths[group_index],
+                    "".join(request.text)
+                    if isinstance(request.text, list)
+                    else request.text,
                     sentence_texts,
                     generated_samples,
                     source_sample_rate,
@@ -802,7 +826,11 @@ def _rebuild_regeneration_subtitles(
                     )
                 timings = candidate_timings
                 timing_method = "whisperx_alignment"
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
+                logging.getLogger(__name__).exception(
+                    "Replacement group %d alignment failed; using weighted timing",
+                    group_index + 1,
+                )
                 timings = build_weighted_sentence_timings(
                     sentence_texts,
                     generated_samples,

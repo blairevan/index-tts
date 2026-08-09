@@ -20,6 +20,7 @@ huggingface:
   offline: true
 
 whisperx:
+  runtime_dir: ../../whisperx
   model_dir: ../checkpoints/whisperx/zh
   language: zh
   device: cuda
@@ -70,6 +71,10 @@ class RuntimeConfigTests(unittest.TestCase):
             self.assertEqual(
                 (config_dir / "../checkpoints/hf_cache").resolve(),
                 config.huggingface.cache_dir,
+            )
+            self.assertEqual(
+                (config_dir / "../../whisperx").resolve(),
+                config.whisperx.runtime_dir,
             )
             self.assertEqual("v2.0.4", config.funasr.model_revision)
 
@@ -252,6 +257,39 @@ class RuntimeConfigTests(unittest.TestCase):
                 self.assertEqual("1", os.environ["TRANSFORMERS_OFFLINE"])
                 self.assertEqual("1", os.environ["HF_DATASETS_OFFLINE"])
                 self.assertEqual("keep", os.environ["UNRELATED_RUNTIME_VALUE"])
+
+    def test_preserves_existing_non_empty_huggingface_cache(self) -> None:
+        """Prefer a non-empty process cache over the YAML fallback."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = load_runtime_config(self._write_config(Path(temp_dir)))
+            with patch.dict(
+                os.environ,
+                {
+                    "HF_HUB_CACHE": "/external/cache",
+                    "HF_HUB_OFFLINE": "0",
+                    "TRANSFORMERS_OFFLINE": "0",
+                    "HF_DATASETS_OFFLINE": "0",
+                },
+                clear=True,
+            ):
+                apply_offline_environment(config)
+
+                self.assertEqual("/external/cache", os.environ["HF_HUB_CACHE"])
+                self.assertEqual("1", os.environ["HF_HUB_OFFLINE"])
+                self.assertEqual("1", os.environ["TRANSFORMERS_OFFLINE"])
+                self.assertEqual("1", os.environ["HF_DATASETS_OFFLINE"])
+
+    def test_replaces_empty_huggingface_cache_with_yaml_fallback(self) -> None:
+        """Treat an empty process cache as absent and use the YAML value."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = load_runtime_config(self._write_config(Path(temp_dir)))
+            with patch.dict(os.environ, {"HF_HUB_CACHE": ""}, clear=True):
+                apply_offline_environment(config)
+
+                self.assertEqual(
+                    str(config.huggingface.cache_dir),
+                    os.environ["HF_HUB_CACHE"],
+                )
 
 
 if __name__ == "__main__":

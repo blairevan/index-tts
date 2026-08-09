@@ -26,9 +26,9 @@ audio_padding_stub = types.ModuleType("audio_padding")
 audio_padding_stub.pad_waveform_boundaries = passthrough_padding
 sys.modules.setdefault("audio_padding", audio_padding_stub)
 
-import cli_v2
-from audio_segment_regenerator import RegenerationResult
-from whisperx_alignment import AlignedCharacter
+import cli_v2  # noqa: E402
+from audio_segment_regenerator import RegenerationResult  # noqa: E402
+from whisperx_alignment import AlignedCharacter  # noqa: E402
 
 
 RUNTIME_CONFIG = """\
@@ -37,6 +37,7 @@ huggingface:
   offline: true
 
 whisperx:
+  runtime_dir: ../../whisperx-runtime
   model_dir: ../models/whisperx/zh
   language: yue
   device: cpu
@@ -82,6 +83,10 @@ class CLIConfigurationTests(unittest.TestCase):
         )
         self.assertEqual("yue", args.whisperx_language)
         self.assertEqual("cpu", args.whisperx_device)
+        self.assertEqual(
+            str((config_path.parent / "../../whisperx-runtime").resolve()),
+            args.whisperx_runtime_dir,
+        )
         self.assertEqual("local-fa-zh", args.connect_aligner_model)
         self.assertEqual("cpu", args.connect_aligner_device)
         self.assertEqual("yaml-revision", args.connect_aligner_revision)
@@ -120,6 +125,136 @@ class CLIConfigurationTests(unittest.TestCase):
                 )
 
         self.assertEqual("/cli/whisperx", args.whisperx_model)
+
+    def test_whisperx_runtime_directory_uses_cli_environment_yaml_priority(self) -> None:
+        """Resolve the fixed runtime with CLI taking precedence over environment."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_runtime_config(Path(temp_dir))
+            with patch.dict(
+                os.environ,
+                {"WHISPERX_RUNTIME_DIR": "/environment/runtime"},
+                clear=True,
+            ):
+                parser = self._load_parser(config_path)
+                environment_args = parser.parse_args(["--voice", "voice.wav"])
+                cli_args = parser.parse_args(
+                    [
+                        "--voice",
+                        "voice.wav",
+                        "--whisperx_runtime_dir",
+                        "/cli/runtime",
+                    ]
+                )
+
+        self.assertEqual("/environment/runtime", environment_args.whisperx_runtime_dir)
+        self.assertEqual("/cli/runtime", cli_args.whisperx_runtime_dir)
+
+    def test_main_formats_missing_runtime_config_without_traceback(self) -> None:
+        """Report a missing preload YAML through the concise pre-parser path."""
+        captured = StringIO()
+        missing_path = "/definitely/missing/index-tts-runtime.yaml"
+        with redirect_stderr(captured), self.assertRaises(SystemExit) as raised:
+            cli_v2.main(["--runtime_config", missing_path])
+
+        self.assertNotEqual(0, raised.exception.code)
+        self.assertIn("运行时配置文件不存在", captured.getvalue())
+        self.assertIn(missing_path, captured.getvalue())
+        self.assertNotIn("Traceback", captured.getvalue())
+
+    def test_main_formats_malformed_runtime_config_without_traceback(self) -> None:
+        """Report malformed YAML through the concise pre-parser path."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "runtime.yaml"
+            config_path.write_text("huggingface: [\n", encoding="utf-8")
+            captured = StringIO()
+            with redirect_stderr(captured), self.assertRaises(SystemExit) as raised:
+                cli_v2.main(["--runtime_config", str(config_path)])
+
+        self.assertNotEqual(0, raised.exception.code)
+        self.assertIn("YAML 解析失败", captured.getvalue())
+        self.assertIn(str(config_path), captured.getvalue())
+        self.assertNotIn("Traceback", captured.getvalue())
+
+    def test_run_regeneration_mode_uses_generated_wav_for_whisperx_metadata(self) -> None:
+        """Execute the real regeneration resolver for a multi-sentence group."""
+        import json
+        import torch
+        import torchaudio
+
+        aligned_paths: list[str] = []
+
+        class FakeAligner:
+            """Return complete deterministic timings for the generated text."""
+
+            def align(self, audio_path, text, start, end):
+                """Capture the retained WAV path and align every input character."""
+                self.assertTrue(Path(audio_path).is_file())
+                self.assertEqual("replacement_1.wav", Path(audio_path).name)
+                self.assertEqual("新一。新二。", text)
+                self.assertEqual(0.0, start)
+                self.assertEqual(2.0, end)
+                aligned_paths.append(audio_path)
+                return tuple(
+                    AlignedCharacter(character, index * 0.25, (index + 1) * 0.25)
+                    for index, character in enumerate(text)
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            config_path = self._write_runtime_config(temp_path)
+            config = cli_v2.preload_runtime_config(
+                ["--runtime_config", str(config_path)]
+            )
+            source_audio = temp_path / "source.mp3"
+            source_subtitle = temp_path / "source.srt"
+            voice = temp_path / "voice.wav"
+            output_audio = temp_path / "output.mp3"
+            output_json = temp_path / "output.json"
+            torchaudio.save(str(source_audio), torch.zeros(1, 32000), 16000)
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n旧一。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧二。\n",
+                encoding="utf-8",
+            )
+            torchaudio.save(str(voice), torch.zeros(1, 1600), 16000)
+            parser = cli_v2.build_argument_parser(config)
+            args = parser.parse_args(
+                [
+                    "--voice",
+                    str(voice),
+                    "--source_audio",
+                    str(source_audio),
+                    "--source_subtitle",
+                    str(source_subtitle),
+                    "--regenerate_segments",
+                    '[["00:00:00.000","00:00:02.000",["新一。","新二。"],1.0]]',
+                    "--output",
+                    str(output_audio),
+                    "--json_subtitle",
+                    str(output_json),
+                ]
+            )
+
+            def write_replacement(**kwargs):
+                """Materialize the continuous replacement WAV."""
+                torchaudio.save(kwargs["output_path"], torch.ones(1, 32000), 16000)
+
+            fake_aligner = FakeAligner()
+            fake_aligner.assertTrue = self.assertTrue
+            fake_aligner.assertEqual = self.assertEqual
+            with patch.object(
+                cli_v2, "concatenate_audio_actions", side_effect=write_replacement
+            ), patch.object(
+                cli_v2, "WhisperXAligner", return_value=fake_aligner
+            ), redirect_stdout(StringIO()):
+                cli_v2.run_regeneration_mode(args, object(), config)
+
+            metadata = json.loads(output_json.read_text(encoding="utf-8"))[
+                "regeneration_groups"
+            ][0]
+
+        self.assertEqual(1, len(aligned_paths))
+        self.assertEqual("whisperx_alignment", metadata["timing_method"])
 
     def test_cli_connect_aligner_revision_overrides_yaml(self) -> None:
         """Prefer an explicit connect aligner revision over the YAML default."""
