@@ -1,0 +1,13 @@
+huggingface:
+  cache_dir: ../checkpoints/hf_cache
+  offline: true
+
+whisperx:
+  model_dir: ../checkpoints/whisperx/zh
+  language: zh
+  device: cuda
+
+funasr:
+  model: fa-zh
+  model_revision: v2.0.4
+  device: cpu

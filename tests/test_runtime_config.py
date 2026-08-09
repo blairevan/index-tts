@@ -1,0 +1,147 @@
+"""Tests for strict runtime configuration loading."""
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from runtime_config import apply_offline_environment, load_runtime_config
+
+
+VALID_CONFIG = """\
+huggingface:
+  cache_dir: ../checkpoints/hf_cache
+  offline: true
+
+whisperx:
+  model_dir: ../checkpoints/whisperx/zh
+  language: zh
+  device: cuda
+
+funasr:
+  model: fa-zh
+  model_revision: v2.0.4
+  device: cpu
+"""
+
+
+class RuntimeConfigTests(unittest.TestCase):
+    """Verify strict runtime configuration loading."""
+
+    def _write_config(self, directory: Path, content: str = VALID_CONFIG) -> Path:
+        """Write one runtime configuration fixture and return its path."""
+        config_path = directory / "runtime.yaml"
+        config_path.write_text(content, encoding="utf-8")
+        return config_path
+
+    def test_loads_runtime_config_and_resolves_relative_paths(self) -> None:
+        """Resolve cache and model paths relative to the YAML file."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir) / "configs"
+            config_dir.mkdir()
+            config_path = self._write_config(config_dir)
+
+            config = load_runtime_config(config_path)
+
+            self.assertEqual(
+                (config_dir / "../checkpoints/hf_cache").resolve(),
+                config.huggingface.cache_dir,
+            )
+            self.assertEqual("v2.0.4", config.funasr.model_revision)
+
+    def test_rejects_missing_file(self) -> None:
+        """Report the resolved path when the YAML file is missing."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            missing_path = Path(temp_dir) / "missing.yaml"
+
+            with self.assertRaisesRegex(FileNotFoundError, "运行时配置文件不存在"):
+                load_runtime_config(missing_path)
+
+    def test_rejects_unknown_top_level_field(self) -> None:
+        """Reject fields outside the exact top-level schema."""
+        content = f"{VALID_CONFIG}\nunexpected: true\n"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "runtime configuration"):
+                load_runtime_config(config_path)
+
+    def test_rejects_unknown_funasr_field(self) -> None:
+        """Reject fields outside the exact FunASR schema."""
+        content = VALID_CONFIG.replace(
+            "  device: cpu\n",
+            "  device: cpu\n  unexpected: true\n",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "funasr"):
+                load_runtime_config(config_path)
+
+    def test_rejects_non_boolean_offline_value(self) -> None:
+        """Reject string values masquerading as booleans."""
+        content = VALID_CONFIG.replace("  offline: true\n", '  offline: "true"\n')
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "huggingface.offline"):
+                load_runtime_config(config_path)
+
+    def test_rejects_blank_model_revision(self) -> None:
+        """Reject a blank FunASR model revision."""
+        content = VALID_CONFIG.replace("  model_revision: v2.0.4\n", '  model_revision: " "\n')
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "funasr.model_revision"):
+                load_runtime_config(config_path)
+
+    def test_rejects_invalid_whisperx_device(self) -> None:
+        """Restrict WhisperX execution to CPU or CUDA."""
+        content = VALID_CONFIG.replace("  device: cuda\n", "  device: mps\n")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "whisperx.device"):
+                load_runtime_config(config_path)
+
+    def test_rejects_invalid_funasr_device(self) -> None:
+        """Restrict FunASR execution to CPU or CUDA."""
+        content = VALID_CONFIG.replace("  device: cpu\n", "  device: mps\n")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "funasr.device"):
+                load_runtime_config(config_path)
+
+    def test_rejects_online_huggingface_configuration(self) -> None:
+        """Require strict offline execution for Hugging Face clients."""
+        content = VALID_CONFIG.replace("  offline: true\n", "  offline: false\n")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir), content)
+
+            with self.assertRaisesRegex(ValueError, "huggingface.offline"):
+                load_runtime_config(config_path)
+
+    def test_applies_offline_environment_without_removing_unrelated_values(self) -> None:
+        """Set offline variables while preserving unrelated environment state."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir))
+            config = load_runtime_config(config_path)
+
+            with patch.dict(os.environ, {"UNRELATED_RUNTIME_VALUE": "keep"}, clear=True):
+                apply_offline_environment(config)
+
+                self.assertEqual(
+                    str(config.huggingface.cache_dir),
+                    os.environ["HF_HUB_CACHE"],
+                )
+                self.assertEqual("1", os.environ["HF_HUB_OFFLINE"])
+                self.assertEqual("1", os.environ["TRANSFORMERS_OFFLINE"])
+                self.assertEqual("1", os.environ["HF_DATASETS_OFFLINE"])
+                self.assertEqual("keep", os.environ["UNRELATED_RUNTIME_VALUE"])
+
+
+if __name__ == "__main__":
+    unittest.main()
