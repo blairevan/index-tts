@@ -21,6 +21,8 @@ import importlib
 import sys
 
 blocked = {"pydub", "faster_whisper"}
+target_module = "indextts.s2mel.modules.openvoice.se_extractor"
+assert target_module not in sys.modules, "se_extractor was preloaded"
 original_import = builtins.__import__
 
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -29,7 +31,7 @@ def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     return original_import(name, globals, locals, fromlist, level)
 
 builtins.__import__ = guarded_import
-importlib.import_module("indextts.s2mel.modules.openvoice.se_extractor")
+importlib.import_module(target_module)
 assert not blocked.intersection(sys.modules)
 """
         environment = os.environ.copy()
