@@ -403,12 +403,20 @@ def normalize_funasr_timestamps(
 class FunASRAligner:
     """Load FunASR lazily and normalize fa-zh character timestamps."""
 
-    def __init__(self, model: str = "fa-zh", device: str = "cpu") -> None:
+    def __init__(
+        self,
+        model: str = "fa-zh",
+        device: str = "cpu",
+        model_revision: str = "v2.0.4",
+    ) -> None:
         """Store configuration without importing or loading FunASR."""
         if device != "cpu":
             raise ValueError("connect aligner device must be cpu.")
+        if not isinstance(model_revision, str) or not model_revision.strip():
+            raise ValueError("connect aligner revision must be non-empty.")
         self.model_name = model
         self.device = device
+        self.model_revision = model_revision
         self._model: object | None = None
 
     def _get_model(self) -> object:
@@ -422,7 +430,7 @@ class FunASRAligner:
                 ) from exc
             self._model = AutoModel(
                 model=self.model_name,
-                model_revision="v2.0.4",
+                model_revision=self.model_revision,
                 device=self.device,
                 disable_update=True,
             )

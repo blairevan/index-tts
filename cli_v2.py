@@ -595,6 +595,7 @@ def build_connect_selector(
     connect_max_gap_ms: float | None,
     connect_aligner_model: str,
     connect_aligner_device: str,
+    connect_aligner_revision: str,
     connect_processing: str,
     connect_max_shorten_ms: float,
 ) -> ConnectCandidateSelector | None:
@@ -621,6 +622,7 @@ def build_connect_selector(
         aligner=FunASRAligner(
             model=connect_aligner_model,
             device=connect_aligner_device,
+            model_revision=connect_aligner_revision,
         ),
         options=ConnectSelectionOptions(
             candidate_count=connect_candidates,
@@ -649,6 +651,7 @@ def concatenate_audio_actions(
     connect_max_gap_ms=None,
     connect_aligner_model="fa-zh",
     connect_aligner_device="cpu",
+    connect_aligner_revision="v2.0.4",
     connect_debug_dir=None,
     connect_processing="conservative",
     connect_max_shorten_ms=120.0,
@@ -708,6 +711,7 @@ def concatenate_audio_actions(
                     connect_max_gap_ms=connect_max_gap_ms,
                     connect_aligner_model=connect_aligner_model,
                     connect_aligner_device=connect_aligner_device,
+                    connect_aligner_revision=connect_aligner_revision,
                     connect_processing=connect_processing,
                     connect_max_shorten_ms=connect_max_shorten_ms,
                 )
@@ -1137,6 +1141,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     connect_max_gap_ms=args.connect_max_gap_ms,
                     connect_aligner_model=args.connect_aligner_model,
                     connect_aligner_device=args.connect_aligner_device,
+                    connect_aligner_revision=args.connect_aligner_revision,
                     connect_debug_dir=args.connect_debug_dir,
                     connect_processing=args.connect_processing,
                     connect_max_shorten_ms=args.connect_max_shorten_ms,
@@ -1260,6 +1265,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             connect_max_gap_ms=args.connect_max_gap_ms,
             connect_aligner_model=args.connect_aligner_model,
             connect_aligner_device=args.connect_aligner_device,
+            connect_aligner_revision=args.connect_aligner_revision,
             connect_debug_dir=args.connect_debug_dir,
             connect_processing=args.connect_processing,
             connect_max_shorten_ms=args.connect_max_shorten_ms,

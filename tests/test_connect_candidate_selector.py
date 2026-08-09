@@ -239,15 +239,19 @@ class CandidateModuleBoundaryTests(unittest.TestCase):
         )
 
 
-def fake_funasr_module() -> types.ModuleType:
+def fake_funasr_module(
+    constructor_calls: list[dict[str, object]] | None = None,
+) -> types.ModuleType:
     """Return a fake FunASR package with complete character timestamps."""
     module = types.ModuleType("funasr")
 
     class AutoModel:
         """Mimic the small portion of FunASR used by the adapter."""
 
-        def __init__(self, **_kwargs) -> None:
-            """Accept model configuration without loading weights."""
+        def __init__(self, **kwargs) -> None:
+            """Capture model configuration without loading weights."""
+            if constructor_calls is not None:
+                constructor_calls.append(kwargs)
 
         def generate(self, **_kwargs):
             """Return two ordered character timestamp pairs."""
@@ -279,6 +283,24 @@ class FunASRAlignerTests(unittest.TestCase):
             aligner = FunASRAligner(model="fa-zh", device="cpu")
             with self.assertRaisesRegex(ValueError, "timestamp output"):
                 aligner.align("candidate.wav", "课程门")
+
+    def test_passes_configured_model_revision(self) -> None:
+        """Pass the configured revision to the lazily loaded FunASR model."""
+        constructor_calls: list[dict[str, object]] = []
+        with patch.dict(
+            sys.modules,
+            {"funasr": fake_funasr_module(constructor_calls)},
+        ):
+            aligner = FunASRAligner(model_revision="custom-revision")
+            aligner.align("candidate.wav", "课程")
+
+        self.assertEqual("custom-revision", constructor_calls[0]["model_revision"])
+        self.assertIs(True, constructor_calls[0]["disable_update"])
+
+    def test_rejects_empty_model_revision(self) -> None:
+        """Reject an empty FunASR model revision before lazy loading."""
+        with self.assertRaisesRegex(ValueError, "revision must be non-empty"):
+            FunASRAligner(model_revision="  ")
 
 
 class FakeAligner:

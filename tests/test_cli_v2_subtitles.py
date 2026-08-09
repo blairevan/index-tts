@@ -557,12 +557,17 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
                     markup_version="26071300",
                     leading_silence=0.0,
                     trailing_silence=0.0,
+                    connect_aligner_revision="custom-revision",
                     connect_debug_dir=str(debug_root),
                 )
 
         segment = inference_calls[0]["presegmented_segments"][0]
         self.assertEqual("课程门户首页", segment.connect_spans[0].text)
         self.assertEqual(3, inference_calls[0]["connect_selector"].options.candidate_count)
+        self.assertEqual(
+            "custom-revision",
+            inference_calls[0]["connect_selector"].aligner.model_revision,
+        )
         self.assertIsNone(
             inference_calls[0]["connect_selector"].options.max_gap_ms
         )
@@ -722,11 +727,13 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             connect_max_gap_ms=None,
             connect_aligner_model="fa-zh",
             connect_aligner_device="cpu",
+            connect_aligner_revision="custom-revision",
             connect_processing="conservative",
             connect_max_shorten_ms=120.0,
         )
 
         self.assertIsNotNone(selector)
+        self.assertEqual("custom-revision", selector.aligner.model_revision)
         self.assertTrue(selector.processing_options.enabled)
         self.assertEqual(120.0, selector.processing_options.maximum_shorten_ms)
 
@@ -738,6 +745,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             connect_max_gap_ms=None,
             connect_aligner_model="fa-zh",
             connect_aligner_device="cpu",
+            connect_aligner_revision="v2.0.4",
             connect_processing="off",
             connect_max_shorten_ms=120.0,
         )
@@ -753,6 +761,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             connect_max_gap_ms=None,
             connect_aligner_model="fa-zh",
             connect_aligner_device="cpu",
+            connect_aligner_revision="v2.0.4",
             connect_processing="conservative",
             connect_max_shorten_ms=120.0,
         )
