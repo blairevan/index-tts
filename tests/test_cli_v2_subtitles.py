@@ -27,6 +27,7 @@ audio_padding_stub.pad_waveform_boundaries = passthrough_padding
 sys.modules.setdefault("audio_padding", audio_padding_stub)
 
 import cli_v2
+from audio_segment_regenerator import RegenerationResult
 from whisperx_alignment import AlignedCharacter
 
 
@@ -677,6 +678,87 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             self.assertIn("collides with a protected path", captured.getvalue())
             self.assertEqual([], inference_calls)
             self.assertFalse(output_path.exists())
+
+    def test_regeneration_passes_connect_aligner_revision_to_replacement(self) -> None:
+        """Forward the CLI revision through the regeneration segment callback."""
+        concatenate_calls = []
+
+        class FakeTTS:
+            """Avoid production model initialization during CLI orchestration."""
+
+            def __init__(self, **_kwargs):
+                """Accept the production model constructor arguments."""
+
+        def capture_concatenate(**kwargs):
+            """Capture the replacement synthesis boundary arguments."""
+            concatenate_calls.append(kwargs)
+
+        def invoke_segment_generator(**kwargs):
+            """Drive the real replacement callback and return a complete result."""
+            kwargs["segment_generator"](
+                kwargs["requests"][0],
+                str(Path(temp_dir) / "replacement.wav"),
+            )
+            return RegenerationResult(
+                output_audio=kwargs["options"].output_audio,
+                output_srt=kwargs["options"].output_srt,
+                output_json=kwargs["options"].output_json,
+                total_seconds=1.0,
+                subtitle_count=1,
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            source_audio = temp_path / "source.mp3"
+            source_subtitle = temp_path / "source.srt"
+            voice = temp_path / "voice.wav"
+            output_path = temp_path / "output.mp3"
+            output_srt = temp_path / "output.srt"
+            source_audio.write_bytes(b"audio")
+            source_subtitle.write_text("subtitle", encoding="utf-8")
+            voice.write_bytes(b"voice")
+            infer_module = types.ModuleType("indextts.infer_v2")
+            infer_module.IndexTTS2 = FakeTTS
+
+            with patch.dict(sys.modules, {"indextts.infer_v2": infer_module}), patch.object(
+                cli_v2,
+                "concatenate_audio_actions",
+                side_effect=capture_concatenate,
+            ), patch.object(
+                cli_v2,
+                "regenerate_audio_segments",
+                side_effect=invoke_segment_generator,
+            ), patch.object(
+                cli_v2,
+                "WhisperXAligner",
+                return_value=object(),
+            ), redirect_stdout(StringIO()):
+                cli_v2.main(
+                    [
+                        "--source_audio",
+                        str(source_audio),
+                        "--source_subtitle",
+                        str(source_subtitle),
+                        "--regenerate_segments",
+                        '[["00:00:00.000","00:00:01.000","\\u0001[connect:测试\\u0001]。",1.0]]',
+                        "--output",
+                        str(output_path),
+                        "--srt",
+                        str(output_srt),
+                        "--voice",
+                        str(voice),
+                        "--markup_version",
+                        "26071300",
+                        "--connect_aligner_revision",
+                        "custom-revision",
+                    ]
+                )
+
+        self.assertEqual(1, len(concatenate_calls))
+        self.assertEqual(
+            "custom-revision",
+            concatenate_calls[0].get("connect_aligner_revision"),
+        )
 
     def test_resolves_default_connect_debug_directory(self) -> None:
         """Derive a persistent sibling directory from the official output."""
