@@ -6,7 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -536,6 +536,79 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
 
             self.assertIsNone(prepared)
             self.assertTrue(debug_collision.is_file())
+
+    def test_regeneration_rejects_connect_debug_root_output_collision(self) -> None:
+        """Reject a protected regeneration debug root before deriving its child."""
+        inference_calls = []
+
+        class FakeTTS:
+            """Expose accidental inference after debug root validation."""
+
+            def __init__(self, **_kwargs):
+                """Accept the production model constructor arguments."""
+
+            def infer(self, **kwargs):
+                """Record and materialize an unsafe debug child if reached."""
+                inference_calls.append(kwargs)
+                Path(kwargs["connect_debug_dir"]).mkdir(parents=True)
+                raise RuntimeError("Inference should not run.")
+
+        def invoke_segment_generator(**kwargs):
+            """Drive the real regeneration segment callback once."""
+            kwargs["segment_generator"](
+                kwargs["requests"][0],
+                str(Path(temp_dir) / "replacement.wav"),
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            source_audio = temp_path / "source.mp3"
+            source_subtitle = temp_path / "source.srt"
+            voice = temp_path / "voice.wav"
+            output_path = temp_path / "output.mp3"
+            output_srt = temp_path / "output.srt"
+            source_audio.write_bytes(b"audio")
+            source_subtitle.write_text("subtitle", encoding="utf-8")
+            voice.write_bytes(b"voice")
+            infer_module = types.ModuleType("indextts.infer_v2")
+            infer_module.IndexTTS2 = FakeTTS
+            captured = StringIO()
+            captured_errors = StringIO()
+
+            with patch.dict(sys.modules, {"indextts.infer_v2": infer_module}), patch.object(
+                cli_v2,
+                "regenerate_audio_segments",
+                side_effect=invoke_segment_generator,
+            ), patch.object(cli_v2, "WhisperXAligner", return_value=object()), redirect_stdout(
+                captured
+            ), redirect_stderr(
+                captured_errors
+            ), self.assertRaises(SystemExit) as raised:
+                cli_v2.main(
+                    [
+                        "--source_audio",
+                        str(source_audio),
+                        "--source_subtitle",
+                        str(source_subtitle),
+                        "--regenerate_segments",
+                        '[["00:00:00.000","00:00:01.000","\\u0001[connect:测试\\u0001]。",1.0]]',
+                        "--output",
+                        str(output_path),
+                        "--srt",
+                        str(output_srt),
+                        "--voice",
+                        str(voice),
+                        "--markup_version",
+                        "26071300",
+                        "--connect_debug_dir",
+                        str(output_path),
+                    ]
+                )
+
+            self.assertEqual(1, raised.exception.code)
+            self.assertIn("collides with a protected path", captured.getvalue())
+            self.assertEqual([], inference_calls)
+            self.assertFalse(output_path.exists())
 
     def test_resolves_default_connect_debug_directory(self) -> None:
         """Derive a persistent sibling directory from the official output."""

@@ -578,12 +578,20 @@ def prepare_connect_debug_dir(
     output_path: str,
     configured_path: str | None,
     protected_paths: Sequence[str | None],
+    subdirectory: str | None = None,
 ) -> str | None:
     """Resolve, validate, and allocate a debug root only when connect is used."""
     if not uses_connect:
         return None
-    requested_path = resolve_connect_debug_dir(output_path, configured_path)
-    validate_connect_debug_path(requested_path, list(protected_paths))
+    requested_root = resolve_connect_debug_dir(output_path, configured_path)
+    validate_connect_debug_path(requested_root, list(protected_paths))
+    requested_path = (
+        os.path.join(requested_root, subdirectory)
+        if subdirectory is not None
+        else requested_root
+    )
+    if subdirectory is not None:
+        validate_connect_debug_path(requested_path, list(protected_paths))
     return allocate_connect_debug_dir(requested_path)
 
 
@@ -653,6 +661,8 @@ def concatenate_audio_actions(
     whisperx_aligner=None,
     subtitle_offset="auto",
     connect_debug_protected_paths: Sequence[str | None] | None = None,
+    connect_debug_output_path: str | None = None,
+    connect_debug_subdirectory: str | None = None,
 ):
     import torch
     import torchaudio
@@ -676,13 +686,14 @@ def concatenate_audio_actions(
     uses_connect = any(plan.has_connect for plan in plans)
     prepared_connect_debug_dir = prepare_connect_debug_dir(
         uses_connect=uses_connect,
-        output_path=output_path,
+        output_path=connect_debug_output_path or output_path,
         configured_path=connect_debug_dir,
         protected_paths=(
             connect_debug_protected_paths
             if connect_debug_protected_paths is not None
             else [output_path, voice, emo]
         ),
+        subdirectory=connect_debug_subdirectory,
     )
 
     # Create temporary directory for segment synthesis
@@ -1113,15 +1124,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 replacement_actions = parse_text_actions(
                     text_to_synthesize, markup_version=args.markup_version
                 )
-                configured_connect_debug_root = (
-                    args.connect_debug_dir
-                    if args.connect_debug_dir is not None
-                    else f"{os.path.splitext(os.path.abspath(args.output))[0]}_connect_debug"
-                )
-                replacement_debug_dir = os.path.join(
-                    configured_connect_debug_root,
-                    f"replacement_{replacement_counter['value']:03d}",
-                )
                 concatenate_audio_actions(
                     actions=replacement_actions,
                     tts=tts,
@@ -1141,7 +1143,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     connect_max_gap_ms=args.connect_max_gap_ms,
                     connect_aligner_model=args.connect_aligner_model,
                     connect_aligner_device=args.connect_aligner_device,
-                    connect_debug_dir=replacement_debug_dir,
+                    connect_debug_dir=args.connect_debug_dir,
                     connect_processing=args.connect_processing,
                     connect_max_shorten_ms=args.connect_max_shorten_ms,
                     connect_debug_protected_paths=[
@@ -1153,6 +1155,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                         args.voice,
                         args.emo,
                     ],
+                    connect_debug_output_path=args.output,
+                    connect_debug_subdirectory=(
+                        f"replacement_{replacement_counter['value']:03d}"
+                    ),
                 )
 
             def clean_replacement_subtitle(text: str) -> str:
