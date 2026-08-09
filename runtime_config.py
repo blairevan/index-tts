@@ -137,13 +137,40 @@ def _parse_whisperx(value: object, source_path: Path) -> WhisperXRuntimeConfig:
     )
 
 
-def _parse_funasr(value: object) -> FunASRRuntimeConfig:
+def _resolve_model_reference(
+    value: object,
+    source_path: Path,
+    section: str,
+    field: str,
+) -> str:
+    """Resolve path-like model references while preserving symbolic model IDs."""
+    model = _require_string(value, section, field)
+    path_like = (
+        Path(model).is_absolute()
+        or model.startswith((".", "~"))
+        or "/" in model
+        or "\\" in model
+    )
+    if not path_like:
+        return model
+    return str(_resolve_path(model, source_path, section, field))
+
+
+def _parse_funasr(
+    value: object,
+    source_path: Path,
+) -> FunASRRuntimeConfig:
     """Parse the FunASR configuration section."""
     section = "funasr"
     mapping = _require_mapping(value, section)
     _require_exact_keys(mapping, {"model", "model_revision", "device"}, section)
     return FunASRRuntimeConfig(
-        model=_require_string(mapping["model"], section, "model"),
+        model=_resolve_model_reference(
+            mapping["model"],
+            source_path,
+            section,
+            "model",
+        ),
         model_revision=_require_string(
             mapping["model_revision"],
             section,
@@ -179,7 +206,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         source_path=source_path,
         huggingface=_parse_huggingface(mapping["huggingface"], source_path),
         whisperx=_parse_whisperx(mapping["whisperx"], source_path),
-        funasr=_parse_funasr(mapping["funasr"]),
+        funasr=_parse_funasr(mapping["funasr"], source_path),
     )
 
 

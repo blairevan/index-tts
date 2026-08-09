@@ -4,11 +4,16 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from audio_segment_regenerator import (
+    GeneratedReplacementSet,
     RegenerationOptions,
     ReplacementRequest,
     SubtitleItem,
+    _build_splice_assembly,
+    _publish_outputs,
+    _rebuild_regeneration_subtitles,
     build_weighted_sentence_timings,
     SentenceTiming,
     load_subtitles,
@@ -215,6 +220,50 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(985, timings[-1].end_sample)
         self.assertEqual(timings[0].end_sample, timings[1].start_sample)
 
+    def test_adjacent_replacements_count_shared_overlap_once(self) -> None:
+        """Keep tail offset equal to the exact adjacent-piece assembly duration."""
+        import torch
+
+        sample_rate = 16000
+        subtitles = [
+            SubtitleItem(0.0, 1.0, "旧一。"),
+            SubtitleItem(1.0, 2.0, "旧二。"),
+            SubtitleItem(2.0, 4.0, "尾部。"),
+        ]
+        requests = [
+            ReplacementRequest(0.0, 1.0, "新一。", 1.0),
+            ReplacementRequest(1.0, 2.0, "新二。", 1.0),
+        ]
+        generated = GeneratedReplacementSet(
+            waveforms=(torch.ones(1, sample_rate), torch.ones(1, sample_rate)),
+            sentence_texts=(("新一。",), ("新二。",)),
+        )
+        assembly = _build_splice_assembly(
+            torch.zeros(1, sample_rate * 4),
+            sample_rate,
+            requests,
+            generated,
+        )
+
+        rebuilt, metadata = _rebuild_regeneration_subtitles(
+            subtitles,
+            requests,
+            generated,
+            assembly,
+            sample_rate,
+            None,
+        )
+
+        tail_samples = round((rebuilt[-1].end - rebuilt[-1].start) * sample_rate)
+        self.assertEqual(
+            assembly.final_waveform.shape[-1] - tail_samples,
+            round(rebuilt[-1].start * sample_rate),
+        )
+        self.assertEqual(
+            -480,
+            sum(int(group["delta_samples"]) for group in metadata),
+        )
+
 
 class CliModeTests(unittest.TestCase):
     """Verify full synthesis and regeneration mode selection."""
@@ -331,6 +380,81 @@ class PathValidationTests(unittest.TestCase):
             )
             self.assertEqual(1.2, metadata["speechSpeed"])
             self.assertEqual("replacement_001.wav", metadata["audio_file"])
+
+
+class PublicationTests(unittest.TestCase):
+    """Verify per-artifact atomic visibility and in-process rollback."""
+
+    def test_publish_stages_in_destination_directory_before_replace(self) -> None:
+        """Keep the formal path absent until its same-directory atomic replace."""
+        import os
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            temporary_output = root / "temporary.mp3"
+            destination = root / "published" / "output.mp3"
+            temporary_output.write_bytes(b"complete audio")
+            real_replace = os.replace
+            replaced_sources: list[Path] = []
+
+            def observing_replace(source: str | Path, target: str | Path) -> None:
+                """Record staging location and perform the real atomic replace."""
+                source_path = Path(source)
+                target_path = Path(target)
+                self.assertFalse(target_path.exists())
+                self.assertEqual(target_path.parent, source_path.parent)
+                replaced_sources.append(source_path)
+                real_replace(source_path, target_path)
+
+            with patch(
+                "audio_segment_regenerator.os.replace",
+                side_effect=observing_replace,
+            ):
+                _publish_outputs({str(destination): str(temporary_output)})
+
+            self.assertEqual(1, len(replaced_sources))
+            self.assertEqual(b"complete audio", destination.read_bytes())
+            self.assertFalse(temporary_output.exists())
+            self.assertEqual([], list(destination.parent.glob(".output.mp3.*.tmp")))
+
+    def test_later_replace_failure_rolls_back_outputs_and_staging(self) -> None:
+        """Remove earlier publications and every staging file after later failure."""
+        import os
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            first_temporary = root / "temporary.mp3"
+            second_temporary = root / "temporary.srt"
+            first_destination = root / "audio" / "output.mp3"
+            second_destination = root / "subtitle" / "output.srt"
+            first_temporary.write_bytes(b"complete audio")
+            second_temporary.write_text("complete subtitle", encoding="utf-8")
+            real_replace = os.replace
+            replace_count = 0
+
+            def failing_replace(source: str | Path, target: str | Path) -> None:
+                """Publish the first artifact and fail before publishing the second."""
+                nonlocal replace_count
+                replace_count += 1
+                if replace_count == 2:
+                    raise OSError("synthetic replace failure")
+                real_replace(source, target)
+
+            with patch(
+                "audio_segment_regenerator.os.replace",
+                side_effect=failing_replace,
+            ):
+                with self.assertRaisesRegex(OSError, "synthetic replace failure"):
+                    _publish_outputs(
+                        {
+                            str(first_destination): str(first_temporary),
+                            str(second_destination): str(second_temporary),
+                        }
+                    )
+
+            self.assertFalse(first_destination.exists())
+            self.assertFalse(second_destination.exists())
+            self.assertEqual([], list(root.rglob(".*.tmp")))
 
 
 class AudioRegenerationTests(unittest.TestCase):

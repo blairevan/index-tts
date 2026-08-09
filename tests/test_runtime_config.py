@@ -73,6 +73,33 @@ class RuntimeConfigTests(unittest.TestCase):
             )
             self.assertEqual("v2.0.4", config.funasr.model_revision)
 
+    def test_preserves_symbolic_funasr_model_id(self) -> None:
+        """Keep symbolic FunASR model IDs unchanged."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir))
+
+            config = load_runtime_config(config_path)
+
+            self.assertEqual("fa-zh", config.funasr.model)
+
+    def test_resolves_relative_funasr_model_path_from_yaml_directory(self) -> None:
+        """Resolve path-like FunASR model values while preserving model IDs."""
+        content = VALID_CONFIG.replace(
+            "  model: fa-zh\n",
+            "  model: ../checkpoints/funasr/fa-zh\n",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir) / "configs"
+            config_dir.mkdir()
+            config_path = self._write_config(config_dir, content)
+
+            config = load_runtime_config(config_path)
+
+            self.assertEqual(
+                str((config_dir / "../checkpoints/funasr/fa-zh").resolve()),
+                config.funasr.model,
+            )
+
     def test_rejects_missing_file(self) -> None:
         """Report the resolved path when the YAML file is missing."""
         with tempfile.TemporaryDirectory() as temp_dir:

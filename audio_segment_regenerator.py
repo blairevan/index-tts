@@ -845,13 +845,18 @@ def _rebuild_regeneration_subtitles(
                 )
             )
         subtitle_index = covered_indexes[-1] + 1
+        previous_piece_is_replacement = (
+            piece_index > 0
+            and assembly.piece_metadata[piece_index - 1]["kind"] == "replacement"
+        )
+        owned_left_overlap = 0 if previous_piece_is_replacement else left_overlap
         group_delta_samples = (
             generated_samples
             - (
                 round(request.end * source_sample_rate)
                 - round(request.start * source_sample_rate)
             )
-            - left_overlap
+            - owned_left_overlap
             - right_overlap
         )
         cumulative_delta_samples += group_delta_samples
@@ -888,7 +893,7 @@ def regenerate_audio_segments(
     subtitle_cleaner: SubtitleCleaner,
     alignment_resolver: AlignmentResolver | None = None,
 ) -> RegenerationResult:
-    """Generate replacement groups, align them, splice audio, and publish atomically."""
+    """Generate, align, splice, and publish each requested artifact atomically."""
     validate_regeneration_paths(options)
     subtitles = load_subtitles(options.source_subtitle)
 
@@ -1181,15 +1186,35 @@ def _format_srt_time(seconds: float) -> str:
 
 
 def _publish_outputs(temp_outputs: dict[str, str]) -> None:
-    """Publish complete temporary artifacts and roll back new files on failure."""
+    """Atomically replace each staged artifact and roll back this process on failure."""
+    staged: list[tuple[Path, Path]] = []
     published: list[Path] = []
     try:
         for output_path, temp_path in temp_outputs.items():
             destination = Path(output_path)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(temp_path, destination)
+            with Path(temp_path).open("rb") as source:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=destination.parent,
+                    prefix=f".{destination.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as staging_file:
+                    staging_path = Path(staging_file.name)
+                    staged.append((staging_path, destination))
+                    shutil.copyfileobj(source, staging_file)
+                    staging_file.flush()
+                    os.fsync(staging_file.fileno())
+        for staging_path, destination in staged:
+            os.replace(staging_path, destination)
             published.append(destination)
+        for temp_path in temp_outputs.values():
+            Path(temp_path).unlink(missing_ok=True)
     except Exception:
         for destination in published:
             destination.unlink(missing_ok=True)
         raise
+    finally:
+        for staging_path, _destination in staged:
+            staging_path.unlink(missing_ok=True)
