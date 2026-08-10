@@ -4,7 +4,7 @@ huggingface:
 
 whisperx:
   runtime_dir: /root/digital_human/whisperx
-  model_dir: /root/digital_human/index-tts/checkpoints/whisperx/zh
+  model_dir: /root/digital_human/whisperx/models/zh
   language: zh
   device: cuda
 
