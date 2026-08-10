@@ -1,6 +1,7 @@
 """Tests for strict runtime configuration loading."""
 
 import ast
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -81,6 +82,41 @@ class RuntimeConfigTests(unittest.TestCase):
         )
 
         self.assertEqual("False", result.stdout.strip())
+
+    def test_importing_infer_v2_forces_offline_flags_over_external_zeroes(
+        self,
+    ) -> None:
+        """Prevent external zero values from disabling strict offline imports."""
+        offline_names = (
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+            "HF_DATASETS_OFFLINE",
+        )
+        environment = os.environ.copy()
+        environment.update({name: "0" for name in offline_names})
+        environment["PYTHONPATH"] = str(PROJECT_ROOT)
+        command = [
+            sys.executable,
+            "-c",
+            (
+                "import json, os; import indextts.infer_v2; "
+                f"print(json.dumps({{name: os.environ[name] for name in {offline_names!r}}}, sort_keys=True))"
+            ),
+        ]
+
+        result = subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        self.assertEqual(
+            {name: "1" for name in offline_names},
+            json.loads(result.stdout.strip().splitlines()[-1]),
+        )
 
     def test_webui_initializes_runtime_before_importing_model(self) -> None:
         """Apply offline runtime configuration before WebUI model imports."""
