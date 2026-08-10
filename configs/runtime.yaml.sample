@@ -1,14 +1,14 @@
 huggingface:
-  cache_dir: /opt/app/aining/digital_human/index-tts/checkpoints/hf_cache
+  cache_dir: /root/digital_human/index-tts/checkpoints/hf_cache
   offline: true
 
 whisperx:
-  runtime_dir: /opt/app/aining/digital_human/whisperx
-  model_dir: /opt/app/aining/digital_human/index-tts/checkpoints/whisperx/zh
+  runtime_dir: /root/digital_human/whisperx
+  model_dir: /root/digital_human/index-tts/checkpoints/whisperx/zh
   language: zh
   device: cuda
 
 funasr:
-  model: /opt/app/aining/digital_human/index-tts/checkpoints/funasr/fa-zh
+  model: /root/digital_human/index-tts/checkpoints/funasr/fa-zh
   model_revision: v2.0.4
   device: cpu
