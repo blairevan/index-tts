@@ -8,7 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from runtime_config import apply_offline_environment, load_runtime_config
+from runtime_config import (
+    apply_offline_environment,
+    initialize_runtime_environment,
+    load_runtime_config,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -257,6 +261,24 @@ class RuntimeConfigTests(unittest.TestCase):
                 self.assertEqual("1", os.environ["TRANSFORMERS_OFFLINE"])
                 self.assertEqual("1", os.environ["HF_DATASETS_OFFLINE"])
                 self.assertEqual("keep", os.environ["UNRELATED_RUNTIME_VALUE"])
+
+    def test_initialize_runtime_environment_loads_config_and_applies_offline_flags(
+        self,
+    ) -> None:
+        """Load one runtime config and apply its strict offline environment."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = self._write_config(Path(temp_dir))
+            with patch.dict(os.environ, {}, clear=True):
+                config = initialize_runtime_environment(config_path)
+
+                self.assertEqual(config_path.resolve(), config.source_path)
+                self.assertEqual(
+                    str(config.huggingface.cache_dir),
+                    os.environ["HF_HUB_CACHE"],
+                )
+                self.assertEqual("1", os.environ["HF_HUB_OFFLINE"])
+                self.assertEqual("1", os.environ["TRANSFORMERS_OFFLINE"])
+                self.assertEqual("1", os.environ["HF_DATASETS_OFFLINE"])
 
     def test_preserves_existing_non_empty_huggingface_cache(self) -> None:
         """Prefer a non-empty process cache over the YAML fallback."""

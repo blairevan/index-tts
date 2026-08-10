@@ -238,3 +238,10 @@ def apply_offline_environment(config: RuntimeConfig) -> None:
             "HF_DATASETS_OFFLINE": "1",
         }
     )
+
+
+def initialize_runtime_environment(path: str | Path) -> RuntimeConfig:
+    """Load runtime configuration, apply offline settings, and return it."""
+    config = load_runtime_config(path)
+    apply_offline_environment(config)
+    return config
