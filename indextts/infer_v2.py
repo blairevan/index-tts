@@ -1,10 +1,9 @@
 import os
 from subprocess import CalledProcessError
 
-os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
-os.environ['HF_HUB_OFFLINE'] = '1'
-os.environ['TRANSFORMERS_OFFLINE'] = '1'
-os.environ['HF_DATASETS_OFFLINE'] = '1'
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_DATASETS_OFFLINE"] = "1"
 import json
 import re
 import time
@@ -34,6 +33,7 @@ from transformers import AutoTokenizer
 from modelscope import AutoModelForCausalLM
 from huggingface_hub import hf_hub_download, utils as hf_utils
 import safetensors
+from tokenizer_contract import tokenize_model_text
 from transformers import SeamlessM4TFeatureExtractor
 import random
 import torch.nn.functional as F
@@ -610,13 +610,17 @@ class IndexTTS2:
                     raise ValueError(
                         f"presegmented segment #{segment_index} must be non-empty."
                     )
-                segment_tokens = self.tokenizer.tokenize(segment_text)
-                if len(segment_tokens) > max_text_tokens_per_segment:
+                segment_tokens = tokenize_model_text(
+                    self.tokenizer,
+                    segment_text,
+                )
+                segment_token_count = len(segment_tokens)
+                if segment_token_count > max_text_tokens_per_segment:
                     raise ValueError(
                         f"presegmented segment #{segment_index} exceeds "
                         f"max_text_tokens_per_segment={max_text_tokens_per_segment}."
                     )
-                if not segment_tokens:
+                if segment_token_count == 0:
                     raise ValueError(
                         f"presegmented segment #{segment_index} produced no tokens."
                     )

@@ -6,8 +6,6 @@ import librosa
 import base64
 from glob import glob
 import numpy as np
-from pydub import AudioSegment
-from faster_whisper import WhisperModel
 import hashlib
 import base64
 import librosa
@@ -17,8 +15,12 @@ model_size = "medium"
 # Run on GPU with FP16
 model = None
 def split_audio_whisper(audio_path, audio_name, target_dir='processed'):
+    from pydub import AudioSegment
+
     global model
     if model is None:
+        from faster_whisper import WhisperModel
+
         model = WhisperModel(model_size, device="cuda", compute_type="float16")
     audio = AudioSegment.from_file(audio_path)
     max_len = len(audio)
@@ -75,6 +77,8 @@ def split_audio_whisper(audio_path, audio_name, target_dir='processed'):
 
 
 def split_audio_vad(audio_path, audio_name, target_dir, split_seconds=10.0):
+    from pydub import AudioSegment
+
     SAMPLE_RATE = 16000
     audio_vad = get_audio_tensor(audio_path)
     segments = get_vad_segments(
@@ -150,4 +154,3 @@ def get_se(audio_path, vc_model, target_dir='processed', vad=True):
     #     raise NotImplementedError('No audio segments found!')
     
     return vc_model.extract_se([audio_path], se_save_path=se_path), audio_name
-

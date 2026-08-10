@@ -1,15 +1,21 @@
 """Tests for subtitle-aligned audio segment regeneration."""
 
 import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from audio_segment_regenerator import (
+    GeneratedReplacementSet,
     RegenerationOptions,
     ReplacementRequest,
     SubtitleItem,
-    _save_debug_segment,
+    _build_splice_assembly,
+    _publish_outputs,
+    _rebuild_regeneration_subtitles,
     build_weighted_sentence_timings,
     SentenceTiming,
     load_subtitles,
@@ -216,6 +222,51 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(985, timings[-1].end_sample)
         self.assertEqual(timings[0].end_sample, timings[1].start_sample)
 
+    def test_adjacent_replacements_count_shared_overlap_once(self) -> None:
+        """Keep tail offset equal to the exact adjacent-piece assembly duration."""
+        import torch
+
+        sample_rate = 16000
+        subtitles = [
+            SubtitleItem(0.0, 1.0, "旧一。"),
+            SubtitleItem(1.0, 2.0, "旧二。"),
+            SubtitleItem(2.0, 4.0, "尾部。"),
+        ]
+        requests = [
+            ReplacementRequest(0.0, 1.0, "新一。", 1.0),
+            ReplacementRequest(1.0, 2.0, "新二。", 1.0),
+        ]
+        generated = GeneratedReplacementSet(
+            waveforms=(torch.ones(1, sample_rate), torch.ones(1, sample_rate)),
+            sentence_texts=(("新一。",), ("新二。",)),
+            segment_paths=("replacement_1.wav", "replacement_2.wav"),
+        )
+        assembly = _build_splice_assembly(
+            torch.zeros(1, sample_rate * 4),
+            sample_rate,
+            requests,
+            generated,
+        )
+
+        rebuilt, metadata = _rebuild_regeneration_subtitles(
+            subtitles,
+            requests,
+            generated,
+            assembly,
+            sample_rate,
+            None,
+        )
+
+        tail_samples = round((rebuilt[-1].end - rebuilt[-1].start) * sample_rate)
+        self.assertEqual(
+            assembly.final_waveform.shape[-1] - tail_samples,
+            round(rebuilt[-1].start * sample_rate),
+        )
+        self.assertEqual(
+            -480,
+            sum(int(group["delta_samples"]) for group in metadata),
+        )
+
 
 class CliModeTests(unittest.TestCase):
     """Verify full synthesis and regeneration mode selection."""
@@ -334,6 +385,92 @@ class PathValidationTests(unittest.TestCase):
             self.assertEqual("replacement_001.wav", metadata["audio_file"])
 
 
+class PublicationTests(unittest.TestCase):
+    """Verify per-artifact atomic visibility and in-process rollback."""
+
+    def test_publish_stages_in_destination_directory_before_replace(self) -> None:
+        """Keep the formal path absent until its same-directory atomic replace."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            temporary_output = root / "temporary.mp3"
+            destination = root / "published" / "output.mp3"
+            temporary_output.write_bytes(b"complete audio")
+            real_replace = os.replace
+            replaced_sources: list[Path] = []
+
+            def observing_replace(source: str | Path, target: str | Path) -> None:
+                """Record staging location and perform the real atomic replace."""
+                source_path = Path(source)
+                target_path = Path(target)
+                self.assertFalse(target_path.exists())
+                self.assertEqual(target_path.parent, source_path.parent)
+                replaced_sources.append(source_path)
+                real_replace(source_path, target_path)
+
+            with patch(
+                "audio_segment_regenerator.os.replace",
+                side_effect=observing_replace,
+            ):
+                _publish_outputs({str(destination): str(temporary_output)})
+
+            self.assertEqual(1, len(replaced_sources))
+            self.assertEqual(b"complete audio", destination.read_bytes())
+            self.assertFalse(temporary_output.exists())
+            self.assertEqual([], list(destination.parent.glob(".output.mp3.*.tmp")))
+
+    def test_later_replace_failure_rolls_back_outputs_and_staging(self) -> None:
+        """Remove earlier publications and every staging file after later failure."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            first_temporary = root / "temporary.mp3"
+            second_temporary = root / "temporary.srt"
+            first_destination = root / "audio" / "output.mp3"
+            second_destination = root / "subtitle" / "output.srt"
+            first_temporary.write_bytes(b"complete audio")
+            second_temporary.write_text("complete subtitle", encoding="utf-8")
+            real_replace = os.replace
+            replace_count = 0
+
+            def failing_replace(source: str | Path, target: str | Path) -> None:
+                """Publish the first artifact and fail before publishing the second."""
+                nonlocal replace_count
+                replace_count += 1
+                if replace_count == 2:
+                    raise OSError("synthetic replace failure")
+                real_replace(source, target)
+
+            with patch(
+                "audio_segment_regenerator.os.replace",
+                side_effect=failing_replace,
+            ):
+                with self.assertRaisesRegex(OSError, "synthetic replace failure"):
+                    _publish_outputs(
+                        {
+                            str(first_destination): str(first_temporary),
+                            str(second_destination): str(second_temporary),
+                        }
+                    )
+
+            self.assertFalse(first_destination.exists())
+            self.assertFalse(second_destination.exists())
+            self.assertEqual([], list(root.rglob(".*.tmp")))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX mode semantics")
+    def test_publish_preserves_source_artifact_mode(self) -> None:
+        """Publish a destination with the readable mode of its source artifact."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            temporary_output = root / "temporary.mp3"
+            destination = root / "published" / "output.mp3"
+            temporary_output.write_bytes(b"complete audio")
+            temporary_output.chmod(0o644)
+            source_mode = stat.S_IMODE(temporary_output.stat().st_mode)
+
+            _publish_outputs({str(destination): str(temporary_output)})
+
+            self.assertEqual(source_mode, stat.S_IMODE(destination.stat().st_mode))
+
+
 class AudioRegenerationTests(unittest.TestCase):
     """Verify real waveform splicing without initializing IndexTTS2."""
 
@@ -341,6 +478,93 @@ class AudioRegenerationTests(unittest.TestCase):
     def cleaner(text: str) -> str:
         """Return replacement display text unchanged for orchestration tests."""
         return text
+
+    def test_regenerate_preserves_nested_group_splice_and_fallback_contract(self) -> None:
+        """Characterize nested generation, retained pieces, fallback, and publication."""
+        import torch
+        import torchaudio
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_audio = Path(temp_dir) / "source.mp3"
+            source_subtitle = Path(temp_dir) / "source.srt"
+            output_audio = Path(temp_dir) / "output.mp3"
+            output_json = Path(temp_dir) / "output.json"
+            debug_dir = Path(temp_dir) / "debug"
+            torchaudio.save(str(source_audio), torch.zeros(1, 16000 * 5), 16000)
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n保留开头。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧一。\n\n"
+                "3\n00:00:02,000 --> 00:00:03,000\n旧二。\n\n"
+                "4\n00:00:03,000 --> 00:00:05,000\n保留结尾。\n",
+                encoding="utf-8",
+            )
+            nested_text = ["新一，", "新二。"]
+            generated_requests: list[ReplacementRequest] = []
+
+            def fake_generator(
+                request: ReplacementRequest, output_path: str
+            ) -> None:
+                """Write one exact three-second clip without boundary padding."""
+                generated_requests.append(request)
+                torchaudio.save(
+                    output_path,
+                    torch.ones(1, 16000 * 3, dtype=torch.float32) * 0.01,
+                    16000,
+                )
+
+            def failing_resolver(
+                segment_path: str,
+                text: str,
+                sentence_texts: list[str] | tuple[str, ...],
+                generated_samples: int,
+                sample_rate: int,
+            ) -> list[SentenceTiming]:
+                """Force the weighted fallback used when WhisperX cannot align."""
+                self.assertTrue(Path(segment_path).is_file())
+                del text, sentence_texts, generated_samples, sample_rate
+                raise RuntimeError("synthetic alignment failure")
+
+            result = regenerate_audio_segments(
+                options=RegenerationOptions(
+                    source_audio=str(source_audio),
+                    source_subtitle=str(source_subtitle),
+                    output_audio=str(output_audio),
+                    output_srt=None,
+                    output_json=str(output_json),
+                    debug_segments_dir=str(debug_dir),
+                ),
+                requests=[ReplacementRequest(1.0, 3.0, nested_text, 1.0)],
+                segment_generator=fake_generator,
+                subtitle_cleaner=self.cleaner,
+                alignment_resolver=failing_resolver,
+            )
+
+            payload = json.loads(output_json.read_text(encoding="utf-8"))
+            manifest = json.loads(
+                (debug_dir / "splice_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                [nested_text],
+                [request.text for request in generated_requests],
+            )
+            self.assertEqual(
+                ["source", "replacement", "source"],
+                [item["kind"] for item in manifest],
+            )
+            self.assertEqual(3.0, manifest[1]["duration"])
+            self.assertEqual(
+                "pronunciation_weight_fallback",
+                payload["regeneration_groups"][0]["timing_method"],
+            )
+            self.assertEqual(
+                15520,
+                payload["regeneration_groups"][0]["delta_samples"],
+            )
+            self.assertEqual("保留开头。", payload["sentences"][0]["text"])
+            self.assertEqual("保留结尾。", payload["sentences"][-1]["text"])
+            self.assertAlmostEqual(3.97, payload["sentences"][-1]["start"], places=3)
+            self.assertTrue(output_audio.is_file())
+            self.assertAlmostEqual(5.97, result.total_seconds, delta=0.02)
 
     def test_regenerate_splices_clip_and_writes_matching_subtitles(self) -> None:
         """Replace one second with two seconds and shift the following subtitle."""
@@ -510,12 +734,15 @@ class AudioRegenerationTests(unittest.TestCase):
                 torchaudio.save(output_path, torch.ones(1, 32000) * 0.01, 16000)
 
             def resolver(
+                segment_path: str,
                 text: str,
                 sentence_texts: list[str] | tuple[str, ...],
                 generated_samples: int,
                 sample_rate: int,
             ) -> list[SentenceTiming]:
                 """Return two deliberately uneven aligned sentence spans."""
+                self.assertTrue(Path(segment_path).is_file())
+                self.assertEqual("replacement_1.wav", Path(segment_path).name)
                 self.assertEqual("新一。新二。", text)
                 self.assertEqual(2, len(sentence_texts))
                 self.assertEqual(32000, generated_samples)
@@ -539,6 +766,58 @@ class AudioRegenerationTests(unittest.TestCase):
                 "regeneration_groups"
             ][0]
             self.assertEqual("whisperx_alignment", metadata["timing_method"])
+
+    def test_generated_replacement_set_rejects_mismatched_segment_paths(self) -> None:
+        """Require one retained WAV path for each replacement waveform."""
+        import torch
+
+        with self.assertRaisesRegex(ValueError, "segment path"):
+            GeneratedReplacementSet(
+                waveforms=(torch.ones(1, 10),),
+                sentence_texts=(("新句。",),),
+                segment_paths=(),
+            )
+
+    def test_alignment_resolver_type_error_is_not_silently_swallowed(self) -> None:
+        """Let programming errors escape instead of using timing fallback."""
+        import torch
+        import torchaudio
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_audio = Path(temp_dir) / "source.mp3"
+            source_subtitle = Path(temp_dir) / "source.srt"
+            output_audio = Path(temp_dir) / "output.mp3"
+            torchaudio.save(str(source_audio), torch.zeros(1, 32000), 16000)
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n旧一。\n\n"
+                "2\n00:00:01,000 --> 00:00:02,000\n旧二。\n",
+                encoding="utf-8",
+            )
+
+            def generator(_request: ReplacementRequest, output_path: str) -> None:
+                """Write a deterministic multi-sentence replacement."""
+                torchaudio.save(output_path, torch.ones(1, 32000), 16000)
+
+            def broken_resolver(*_args) -> list[SentenceTiming]:
+                """Represent a programming error that must remain visible."""
+                raise TypeError("resolver signature bug")
+
+            with self.assertRaisesRegex(TypeError, "resolver signature bug"):
+                regenerate_audio_segments(
+                    options=RegenerationOptions(
+                        source_audio=str(source_audio),
+                        source_subtitle=str(source_subtitle),
+                        output_audio=str(output_audio),
+                        output_srt=str(Path(temp_dir) / "output.srt"),
+                        output_json=None,
+                    ),
+                    requests=[
+                        ReplacementRequest(0.0, 2.0, "新一。新二。", 1.0)
+                    ],
+                    segment_generator=generator,
+                    subtitle_cleaner=self.cleaner,
+                    alignment_resolver=broken_resolver,
+                )
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 from statistics import median
 from typing import Sequence
 
@@ -403,17 +404,41 @@ def normalize_funasr_timestamps(
 class FunASRAligner:
     """Load FunASR lazily and normalize fa-zh character timestamps."""
 
-    def __init__(self, model: str = "fa-zh", device: str = "cpu") -> None:
+    def __init__(
+        self,
+        model: str = "fa-zh",
+        device: str = "cpu",
+        model_revision: str = "v2.0.4",
+    ) -> None:
         """Store configuration without importing or loading FunASR."""
         if device != "cpu":
             raise ValueError("connect aligner device must be cpu.")
-        self.model_name = model
+        if not isinstance(model_revision, str) or not model_revision.strip():
+            raise ValueError("connect aligner revision must be non-empty.")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("connect aligner model path must be non-empty.")
+        self.model_path = Path(model).expanduser().resolve()
         self.device = device
+        self.model_revision = model_revision
         self._model: object | None = None
 
     def _get_model(self) -> object:
         """Create and cache the approved timestamp model on first use."""
         if self._model is None:
+            config_exists = any(
+                (self.model_path / filename).is_file()
+                for filename in ("configuration.json", "config.yaml")
+            )
+            if not (
+                self.model_path.is_dir()
+                and (self.model_path / "model.pt").is_file()
+                and config_exists
+            ):
+                raise RuntimeError(
+                    f"FunASR 本地模型快照无效：{self.model_path}。"
+                    "请联网时手动下载完整快照（model.pt 及 "
+                    "configuration.json 或 config.yaml），再离线重试。"
+                )
             try:
                 from funasr import AutoModel
             except ImportError as exc:
@@ -421,8 +446,9 @@ class FunASRAligner:
                     "FunASR is required for connect alignment; run uv sync."
                 ) from exc
             self._model = AutoModel(
-                model=self.model_name,
-                model_revision="v2.0.4",
+                model=str(self.model_path),
+                model_path=str(self.model_path),
+                model_revision=self.model_revision,
                 device=self.device,
                 disable_update=True,
             )

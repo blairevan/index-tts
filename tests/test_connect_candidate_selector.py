@@ -239,15 +239,19 @@ class CandidateModuleBoundaryTests(unittest.TestCase):
         )
 
 
-def fake_funasr_module() -> types.ModuleType:
+def fake_funasr_module(
+    constructor_calls: list[dict[str, object]] | None = None,
+) -> types.ModuleType:
     """Return a fake FunASR package with complete character timestamps."""
     module = types.ModuleType("funasr")
 
     class AutoModel:
         """Mimic the small portion of FunASR used by the adapter."""
 
-        def __init__(self, **_kwargs) -> None:
-            """Accept model configuration without loading weights."""
+        def __init__(self, **kwargs) -> None:
+            """Capture model configuration without loading weights."""
+            if constructor_calls is not None:
+                constructor_calls.append(kwargs)
 
         def generate(self, **_kwargs):
             """Return two ordered character timestamp pairs."""
@@ -260,25 +264,86 @@ def fake_funasr_module() -> types.ModuleType:
 class FunASRAlignerTests(unittest.TestCase):
     """Verify lazy loading and strict output normalization."""
 
+    @staticmethod
+    def create_snapshot(directory: Path) -> Path:
+        """Create the minimum complete local FunASR snapshot."""
+        snapshot = directory / "fa-zh"
+        snapshot.mkdir()
+        (snapshot / "model.pt").write_bytes(b"weights")
+        (snapshot / "configuration.json").write_text("{}", encoding="utf-8")
+        return snapshot
+
     def test_does_not_import_funasr_until_align(self) -> None:
         """Keep no-connect tasks independent from the alignment package."""
-        previous_module = sys.modules.pop("funasr", None)
-        try:
-            aligner = FunASRAligner(model="fa-zh", device="cpu")
-            self.assertNotIn("funasr", sys.modules)
-            with patch.dict(sys.modules, {"funasr": fake_funasr_module()}):
-                timestamps = aligner.align("candidate.wav", "课程")
-            self.assertEqual("课", timestamps[0].text)
-        finally:
-            if previous_module is not None:
-                sys.modules["funasr"] = previous_module
+        with tempfile.TemporaryDirectory() as temp_dir:
+            snapshot = self.create_snapshot(Path(temp_dir))
+            previous_module = sys.modules.pop("funasr", None)
+            try:
+                aligner = FunASRAligner(model=str(snapshot), device="cpu")
+                self.assertNotIn("funasr", sys.modules)
+                with patch.dict(sys.modules, {"funasr": fake_funasr_module()}):
+                    timestamps = aligner.align("candidate.wav", "课程")
+                self.assertEqual("课", timestamps[0].text)
+            finally:
+                if previous_module is not None:
+                    sys.modules["funasr"] = previous_module
 
     def test_rejects_malformed_funasr_output(self) -> None:
         """Fail when alignment does not cover the normalized transcript."""
-        with patch.dict(sys.modules, {"funasr": fake_funasr_module()}):
-            aligner = FunASRAligner(model="fa-zh", device="cpu")
-            with self.assertRaisesRegex(ValueError, "timestamp output"):
-                aligner.align("candidate.wav", "课程门")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            snapshot = self.create_snapshot(Path(temp_dir))
+            with patch.dict(sys.modules, {"funasr": fake_funasr_module()}):
+                aligner = FunASRAligner(model=str(snapshot), device="cpu")
+                with self.assertRaisesRegex(ValueError, "timestamp output"):
+                    aligner.align("candidate.wav", "课程门")
+
+    def test_passes_configured_model_revision(self) -> None:
+        """Pass the configured revision to the lazily loaded FunASR model."""
+        constructor_calls: list[dict[str, object]] = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            snapshot = self.create_snapshot(Path(temp_dir))
+            with patch.dict(
+                sys.modules,
+                {"funasr": fake_funasr_module(constructor_calls)},
+            ):
+                aligner = FunASRAligner(
+                    model=str(snapshot), model_revision="custom-revision"
+                )
+                aligner.align("candidate.wav", "课程")
+
+        self.assertEqual("custom-revision", constructor_calls[0]["model_revision"])
+        self.assertIs(True, constructor_calls[0]["disable_update"])
+        self.assertEqual(str(snapshot.resolve()), constructor_calls[0]["model"])
+
+    def test_rejects_symbolic_model_before_importing_funasr(self) -> None:
+        """Reject a model ID before any lazy FunASR import can run."""
+        aligner = FunASRAligner(model="fa-zh", device="cpu")
+        with patch("builtins.__import__", side_effect=AssertionError("imported")):
+            with self.assertRaisesRegex(RuntimeError, "手动下载"):
+                aligner.align("candidate.wav", "课程")
+
+    def test_rejects_incomplete_snapshot_before_constructing_model(self) -> None:
+        """Require weights and a supported config before AutoModel construction."""
+        constructor_calls: list[dict[str, object]] = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            snapshot = Path(temp_dir) / "fa-zh"
+            snapshot.mkdir()
+            (snapshot / "model.pt").write_bytes(b"weights")
+            with patch.dict(
+                sys.modules,
+                {"funasr": fake_funasr_module(constructor_calls)},
+            ):
+                aligner = FunASRAligner(model=str(snapshot), device="cpu")
+                with self.assertRaisesRegex(RuntimeError, "手动下载") as caught:
+                    aligner.align("candidate.wav", "课程")
+
+        self.assertIn(str(snapshot.resolve()), str(caught.exception))
+        self.assertEqual([], constructor_calls)
+
+    def test_rejects_empty_model_revision(self) -> None:
+        """Reject an empty FunASR model revision before lazy loading."""
+        with self.assertRaisesRegex(ValueError, "revision must be non-empty"):
+            FunASRAligner(model_revision="  ")
 
 
 class FakeAligner:
