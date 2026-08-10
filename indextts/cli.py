@@ -1,10 +1,17 @@
 import os
+from pathlib import Path
 import sys
 import warnings
+
+from runtime_config import initialize_runtime_environment
+
 # Suppress warnings from tensorflow and other libraries
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 def main():
+    initialize_runtime_environment(
+        Path(__file__).resolve().parents[1] / "configs" / "runtime.yaml"
+    )
     import argparse
     parser = argparse.ArgumentParser(description="IndexTTS Command Line")
     parser.add_argument("text", type=str, help="Text to be synthesized")

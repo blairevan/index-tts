@@ -1,5 +1,6 @@
 """Tests for strict runtime configuration loading."""
 
+import ast
 import os
 from pathlib import Path
 import subprocess
@@ -39,6 +40,30 @@ funasr:
 class RuntimeConfigTests(unittest.TestCase):
     """Verify strict runtime configuration loading."""
 
+    def assert_runtime_initialization_precedes_model_import(
+        self,
+        relative_path: str,
+        model_module: str,
+    ) -> None:
+        """Require one runtime initializer call before a selected model import."""
+        source_path = PROJECT_ROOT / relative_path
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), source_path.name)
+        initializer_lines = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "initialize_runtime_environment"
+        ]
+        model_import_lines = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == model_module
+        ]
+        self.assertTrue(initializer_lines, f"{relative_path} lacks runtime initialization")
+        self.assertTrue(model_import_lines, f"{relative_path} lacks {model_module} import")
+        self.assertLess(min(initializer_lines), min(model_import_lines))
+
     def test_importing_cli_does_not_import_indextts_runtime(self) -> None:
         """Keep model libraries unloaded until YAML environment is applied."""
         command = [
@@ -56,6 +81,26 @@ class RuntimeConfigTests(unittest.TestCase):
         )
 
         self.assertEqual("False", result.stdout.strip())
+
+    def test_webui_initializes_runtime_before_importing_model(self) -> None:
+        """Apply offline runtime configuration before WebUI model imports."""
+        self.assert_runtime_initialization_precedes_model_import(
+            "webui.py",
+            "indextts.infer_v2",
+        )
+
+    def test_legacy_cli_initializes_runtime_before_importing_model(self) -> None:
+        """Apply offline runtime configuration before legacy CLI model imports."""
+        self.assert_runtime_initialization_precedes_model_import(
+            "indextts/cli.py",
+            "indextts.infer",
+        )
+
+    def test_legacy_infer_does_not_hardcode_huggingface_cache(self) -> None:
+        """Leave Hugging Face cache selection to shared runtime initialization."""
+        source = (PROJECT_ROOT / "indextts/infer.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("HF_HUB_CACHE", source)
 
     def _write_config(self, directory: Path, content: str = VALID_CONFIG) -> Path:
         """Write one runtime configuration fixture and return its path."""

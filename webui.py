@@ -7,6 +7,8 @@ import time
 
 import warnings
 
+from runtime_config import initialize_runtime_environment
+
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -15,6 +17,7 @@ import pandas as pd
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 sys.path.append(os.path.join(current_dir, "indextts"))
+initialize_runtime_environment(os.path.join(current_dir, "configs", "runtime.yaml"))
 
 import argparse
 parser = argparse.ArgumentParser(
