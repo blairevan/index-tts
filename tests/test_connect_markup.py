@@ -2,6 +2,11 @@
 
 import unittest
 
+from connect_candidate_selector import (
+    CharacterTimestamp,
+    _measure_connect_gaps,
+    map_alignment_to_source_offsets,
+)
 from connect_markup import ConnectSpan, split_forced_segments
 
 
@@ -59,13 +64,17 @@ class ConnectMarkupTests(unittest.TestCase):
             )
 
     def test_accepts_mixed_text_connect_content(self) -> None:
-        segments = split_forced_segments(
-            "[connect:课程2]首页。",
-            max_char_len=40,
-        )
+        with self.assertLogs("connect_markup", level="WARNING") as logs:
+            segments = split_forced_segments(
+                "[connect:课程2]首页。",
+                max_char_len=40,
+            )
         self.assertEqual(
-            (ConnectSpan("课程2", 0, 3),),
+            (ConnectSpan("课程", 0, 2),),
             segments[0].connect_spans,
+        )
+        self.assertTrue(
+            any("splitting into 1 Chinese sub-span(s)" in entry for entry in logs.output)
         )
 
     def test_keeps_connect_token_atomic_at_length_boundary(self) -> None:
@@ -107,6 +116,156 @@ class ConnectMarkupTests(unittest.TestCase):
                 "前文[connect:课程门户。",
                 max_char_len=40,
             )
+
+    def test_connect_with_punctuation_splits_into_chinese_sub_spans(self) -> None:
+        """Split punctuation-containing connect payload into >=2 Chinese sub-spans."""
+        text = "它的来历，\x01[connect:还和“双龙戏珠”的传说有关\x01]。"
+        with self.assertLogs("connect_markup", level="WARNING") as logs:
+            segments = split_forced_segments(
+                text,
+                max_char_len=40,
+                markup_version="26071300",
+            )
+        segment = segments[1]
+        self.assertEqual("它的来历，", segments[0].synthesis_text)
+        self.assertEqual("还和“双龙戏珠”的传说有关。", segment.synthesis_text)
+        self.assertEqual("还和“双龙戏珠”的传说有关。", segment.subtitle_text)
+        self.assertEqual(
+            ["还和", "双龙戏珠", "的传说有关"],
+            [span.text for span in segment.connect_spans],
+        )
+        for span in segment.connect_spans:
+            self.assertEqual(
+                span.text,
+                segment.synthesis_text[span.start_char : span.end_char],
+            )
+        self.assertTrue(
+            any("splitting into 3 Chinese sub-span(s)" in entry for entry in logs.output)
+        )
+        timestamps = [
+            CharacterTimestamp(char, idx * 100, idx * 100 + 80)
+            for idx, char in enumerate(segment.alignment_text)
+        ]
+        mapping, reasons = map_alignment_to_source_offsets(segment, timestamps)
+        self.assertEqual([], reasons)
+        gaps, gap_reasons = _measure_connect_gaps(segment, mapping, speech_speed=1.0)
+        self.assertEqual([], gap_reasons)
+        self.assertEqual(
+            [
+                ("还", "和"),
+                ("双", "龙"),
+                ("龙", "戏"),
+                ("戏", "珠"),
+                ("的", "传"),
+                ("传", "说"),
+                ("说", "有"),
+                ("有", "关"),
+            ],
+            [(gap.left_text, gap.right_text) for gap in gaps],
+        )
+
+    def test_connect_with_digits_without_chinese_pair_degrades(self) -> None:
+        """Degrade payloads like '在2008年' to plain synthesis without dropping digits."""
+        text = "鲁塘\x01[replace:傩\x01|挪\x01]舞\x01[connect:在2008年\x01]被列入名录。"
+        with self.assertLogs("connect_markup", level="WARNING") as logs:
+            segments = split_forced_segments(
+                text,
+                max_char_len=40,
+                markup_version="26071300",
+            )
+        segment = segments[0]
+        self.assertEqual("鲁塘 挪 舞在2008年被列入名录。", segment.synthesis_text)
+        self.assertEqual("鲁塘傩舞在2008年被列入名录。", segment.subtitle_text)
+        self.assertEqual((), segment.connect_spans)
+        self.assertTrue(
+            any("degrading to plain synthesis" in entry for entry in logs.output)
+        )
+
+    def test_connect_with_digits_preserves_surrounding_chinese_sub_spans(self) -> None:
+        """Keep >=2-char Chinese sub-spans around digits without crossing digits."""
+        with self.assertLogs("connect_markup", level="WARNING"):
+            segments = split_forced_segments(
+                "\x01[connect:鲁塘2008年后\x01]",
+                max_char_len=40,
+                markup_version="26071300",
+            )
+        segment = segments[0]
+        self.assertEqual("鲁塘2008年后", segment.synthesis_text)
+        self.assertEqual(
+            ["鲁塘", "年后"],
+            [segment.synthesis_text[s.start_char : s.end_char] for s in segment.connect_spans],
+        )
+
+    def test_connect_single_chinese_with_non_cjk_degrades(self) -> None:
+        """Degrade single CJK character plus non-CJK payload to plain synthesis."""
+        with self.assertLogs("connect_markup", level="WARNING") as logs:
+            segments = split_forced_segments(
+                "[connect:第1]部分。",
+                max_char_len=40,
+            )
+        self.assertEqual("第1部分。", segments[0].synthesis_text)
+        self.assertEqual((), segments[0].connect_spans)
+        self.assertTrue(
+            any("degrading to plain synthesis" in entry for entry in logs.output)
+        )
+
+    def test_leading_and_trailing_whitespace_preserves_aligned_offsets(self) -> None:
+        """Adjust connect offsets when leading/trailing whitespace is trimmed."""
+        segments = split_forced_segments(
+            "\n\x01[connect:同学们好\x01] ",
+            max_char_len=40,
+            markup_version="26071300",
+        )
+        segment = segments[0]
+        self.assertEqual("同学们好", segment.synthesis_text)
+        self.assertEqual((ConnectSpan("同学们好", 0, 4),), segment.connect_spans)
+        self.assertEqual((0, 1, 2, 3), segment.alignment_source_offsets)
+
+    def test_adjacent_connect_tags_remain_independent(self) -> None:
+        """Keep adjacent connect tags as separate spans without merging."""
+        text = "\x01[connect:非常有生命力的\x01]\x01[connect:地方非遗舞蹈\x01]"
+        segments = split_forced_segments(
+            text,
+            max_char_len=40,
+            markup_version="26071300",
+        )
+        segment = segments[0]
+        self.assertEqual("非常有生命力的地方非遗舞蹈", segment.synthesis_text)
+        self.assertEqual(
+            (
+                ConnectSpan("非常有生命力的", 0, 7),
+                ConnectSpan("地方非遗舞蹈", 7, 13),
+            ),
+            segment.connect_spans,
+        )
+
+    def test_merged_forced_segments_preserve_split_connect_offsets(self) -> None:
+        """Keep split connect spans aligned after cli_v2._merge_forced_segments."""
+        from cli_v2 import _merge_forced_segments
+
+        text = (
+            "鲁塘\x01[replace:傩\x01|挪\x01]舞\x01[connect:在2008年\x01]被列入名录。"
+            "它的来历，\x01[connect:还和“双龙戏珠”的传说有关\x01]。"
+        )
+        units = split_forced_segments(
+            text,
+            max_char_len=40,
+            markup_version="26071300",
+        )
+        merged = _merge_forced_segments(units)
+        self.assertEqual(
+            ["还和", "双龙戏珠", "的传说有关"],
+            [merged.synthesis_text[s.start_char : s.end_char] for s in merged.connect_spans],
+        )
+        timestamps = [
+            CharacterTimestamp(char, idx * 100, idx * 100 + 80)
+            for idx, char in enumerate(merged.alignment_text)
+        ]
+        mapping, reasons = map_alignment_to_source_offsets(merged, timestamps)
+        self.assertEqual([], reasons)
+        gaps, gap_reasons = _measure_connect_gaps(merged, mapping, speech_speed=1.0)
+        self.assertEqual([], gap_reasons)
+        self.assertEqual(8, len(gaps))
 
 
 if __name__ == "__main__":

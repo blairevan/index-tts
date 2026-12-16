@@ -1,11 +1,14 @@
 """Parse synthesis markup into subtitle-aligned forced segments."""
 
 from dataclasses import dataclass
+import logging
 import re
 
 
+logger = logging.getLogger(__name__)
 _NEW_MARKUP_VERSION = "26071300"
 _CJK_PATTERN = re.compile(r"[\u3400-\u9fff]+\Z")
+_CJK_CONNECT_SPAN_PATTERN = re.compile(r"[\u3400-\u9fff]{2,}")
 _BOUNDARY_TOKENS = {
     ",",
     "，",
@@ -247,14 +250,39 @@ def _build_segment(tokens: list[_MarkupToken]) -> ForcedSegment | None:
     alignment_source_offsets: list[int | None] = []
     synthesis_cursor = 0
     for token in tokens:
-        if token.connect_text is not None and re.search(r'[㐀-鿿]', token.connect_text):
-            start_char = synthesis_cursor - leading_chars
-            end_char = start_char + len(token.synthesis_text)
-            if start_char < 0 or end_char > len(synthesis_text):
-                raise ValueError("connect offsets are invalid after normalization.")
-            spans.append(
-                ConnectSpan(token.connect_text, start_char, end_char)
+        if token.connect_text is not None:
+            token_start = synthesis_cursor - leading_chars
+            sub_matches = list(
+                _CJK_CONNECT_SPAN_PATTERN.finditer(token.synthesis_text)
             )
+            is_pure_cjk = (
+                len(token.connect_text) >= 2
+                and _CJK_PATTERN.fullmatch(token.connect_text) is not None
+            )
+            if not is_pure_cjk:
+                if sub_matches:
+                    logger.warning(
+                        "connect payload contains non-Chinese characters; "
+                        "splitting into %d Chinese sub-span(s): %r",
+                        len(sub_matches),
+                        token.connect_text,
+                    )
+                else:
+                    logger.warning(
+                        "connect payload has no contiguous >=2 Chinese "
+                        "characters; degrading to plain synthesis: %r",
+                        token.connect_text,
+                    )
+            for sub_match in sub_matches:
+                start_char = token_start + sub_match.start()
+                end_char = token_start + sub_match.end()
+                if start_char < 0 or end_char > len(synthesis_text):
+                    raise ValueError(
+                        "connect offsets are invalid after normalization."
+                    )
+                spans.append(
+                    ConnectSpan(sub_match.group(0), start_char, end_char)
+                )
         alignment_characters.extend(token.alignment_text)
         alignment_source_offsets.extend(
             None
