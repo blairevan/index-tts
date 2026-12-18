@@ -1,3 +1,4 @@
+import math
 import os
 import random
 import re
@@ -6,6 +7,44 @@ import torch
 import torchaudio
 
 MATPLOTLIB_FLAG = False
+
+
+PCM16_MAX = 32767.0
+TAIL_FADE_MS = 20.0
+
+
+def reserve_headroom(samples: torch.Tensor, limit: float = 0.63) -> torch.Tensor:
+    """Scale loud floating-point audio uniformly before PCM or MP3 encoding."""
+    peak = samples.abs().amax()
+    if not torch.isfinite(peak):
+        raise ValueError("音频包含非有限采样值")
+    # The 22.05 kHz MP3 round trip produced peaks up to 1.46 times full scale.
+    return samples * (limit / peak) if peak > limit else samples
+
+
+def save_pcm_wav(path, wav: torch.Tensor, sampling_rate: int) -> None:
+    """Convert PCM-scale samples once and write signed PCM16 with torchaudio 2.8."""
+    samples = wav.detach().to(device="cpu", dtype=torch.float32) / PCM16_MAX
+    torchaudio.save(
+        path, samples.clamp_(-1.0, 1.0), sampling_rate, encoding="PCM_S", bits_per_sample=16
+    )
+
+
+def fade_out_tail(
+    wav: torch.Tensor, sampling_rate: int, fade_ms: float = TAIL_FADE_MS
+) -> torch.Tensor:
+    """Apply a raised-cosine ramp to the tail without modifying the source samples."""
+    if wav.numel() == 0 or fade_ms <= 0:
+        return wav
+    n = min(int(sampling_rate * fade_ms / 1000.0), wav.shape[-1])
+    if n <= 1:
+        return wav
+    # 用升余弦而不是线性斜坡：它到零时斜率也为零，因此淡出本身不会引入新的
+    # 导数不连续点。
+    ramp = 0.5 * (1.0 + torch.cos(torch.linspace(0.0, math.pi, n, device=wav.device)))
+    out = wav.clone()
+    out[..., -n:] = (out[..., -n:].to(torch.float32) * ramp).to(wav.dtype)
+    return out
 
 
 def load_audio(audiopath, sampling_rate):

@@ -54,6 +54,7 @@ class TextNormalizer:
             "$": ".",
             **self.char_rep_map,
         }
+        self.clean_pattern = re.compile("|".join(map(re.escape, self.char_rep_map)))
         self.enable_glossary = enable_glossary
         # 术语词汇表：用户可自定义专业术语的读法
         # 格式: {"原始术语": {"en": "英文读法", "zh": "中文读法"}}
@@ -137,11 +138,53 @@ class TextNormalizer:
             )
             self.en_normalizer = NormalizerEn(overwrite_cache=False)
 
-    def normalize(self, text: str) -> str:
+    G2P_PRONUNCIATION_ANNOTATION_PATTERN = re.compile(r"<([^|<>\n]+)\|([^<>\n]+)>")
+
+    def _protect_pronunciation_annotations(
+        self, text: str
+    ) -> tuple[str, dict[str, str]]:
+        """Protect pronunciation digits from expansion by either normalizer."""
+        placeholders: dict[str, str] = {}
+        marker = "PRONPLACEHOLDER"
+        while marker in text.upper():
+            marker += "X"
+
+        def protect(match: re.Match[str]) -> str:
+            """Use a letters-only key so number normalization leaves it intact."""
+            index = len(placeholders) + 1
+            tag = ""
+            while index:
+                index, digit = divmod(index - 1, 26)
+                tag = chr(ord("A") + digit) + tag
+            key = f"{marker}{tag}{marker}"
+            placeholders[key] = match.group(0)
+            return key
+
+        protected = self.G2P_PRONUNCIATION_ANNOTATION_PATTERN.sub(protect, text)
+        return protected, placeholders
+
+    @staticmethod
+    def _restore_pronunciation_annotations(
+        text: str, placeholders: dict[str, str]
+    ) -> str:
+        """Restore annotations even if the English normalizer changed case."""
+        for key, original in placeholders.items():
+            text, count = re.subn(key, lambda _: original, text, flags=re.IGNORECASE)
+            if count != 1:
+                raise ValueError(
+                    "Text normalization changed a pronunciation annotation."
+                )
+        return text
+
+    def normalize(self, text: str, *, english: bool = False) -> str:
+        """Keep English tasks in English even for number-only groups or edits."""
         if not self.zh_normalizer or not self.en_normalizer:
             print("Error, text normalizer is not initialized !!!")
             return ""
-        if self.use_chinese(text):
+        # Keep visible words separate from adjacent digits and exclude phonemes.
+        language_text = self.G2P_PRONUNCIATION_ANNOTATION_PATTERN.sub(r" \1 ", text)
+        text, placeholders = self._protect_pronunciation_annotations(text)
+        if not english and self.use_chinese(language_text):
             text = re.sub(TextNormalizer.ENGLISH_CONTRACTION_PATTERN, r"\1 is", text, flags=re.IGNORECASE)
             # 应用术语词汇表（优先级最高，在所有保护之前）
             if self.enable_glossary:
@@ -180,7 +223,7 @@ class TextNormalizer:
                 print(traceback.format_exc())
             pattern = re.compile("|".join(re.escape(p) for p in self.char_rep_map.keys()))
             result = pattern.sub(lambda x: self.char_rep_map[x.group()], result)
-        return result
+        return self._restore_pronunciation_annotations(result, placeholders)
 
     def correct_pinyin(self, pinyin: str):
         """

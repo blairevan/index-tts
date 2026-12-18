@@ -9,11 +9,21 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from whisperx_alignment import WhisperXAligner
+from whisperx_alignment import AlignedCharacter, WhisperXAligner, build_sentence_boundaries
 
 
 class WhisperXAlignmentDiagnosticsTests(unittest.TestCase):
     """Verify alignment logs expose the raw acoustic time axis."""
+
+    def test_trailing_ctc_frame_stays_inside_generated_audio(self) -> None:
+        """Intersect the final 20 ms frame with the requested waveform."""
+        chars = (AlignedCharacter("甲", 0.0, 2.0), AlignedCharacter("乙", 2.0, 5.012))
+        points = build_sentence_boundaries(["甲", "乙"], chars, audio_end=4.992)
+        self.assertEqual(points, ((0.0, 2.0), (2.0, 4.992)))
+        with self.assertRaises(ValueError):
+            build_sentence_boundaries(["甲", "乙"], chars, audio_end=4.5)
+        with self.assertRaises(ValueError):
+            build_sentence_boundaries(["甲", "乙"], chars, audio_start=0.3, audio_end=5.012)
 
     def test_logs_request_and_raw_character_boundaries(self) -> None:
         """Log the exact alignment window and returned first/last characters."""

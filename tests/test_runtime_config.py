@@ -70,7 +70,8 @@ class RuntimeConfigTests(unittest.TestCase):
         command = [
             sys.executable,
             "-c",
-            "import sys, cli_v2; print('indextts.infer_v2' in sys.modules)",
+            "import sys, cli_v2; print(any(name in sys.modules for name in "
+            "('indextts.infer_v2', 'indextts.infer_v2_5')))",
         ]
 
         result = subprocess.run(
@@ -82,6 +83,51 @@ class RuntimeConfigTests(unittest.TestCase):
         )
 
         self.assertEqual("False", result.stdout.strip())
+
+    def test_cli_initializes_offline_environment_before_25_only(self) -> None:
+        """Check the real CLI import boundary without loading weights or downloading."""
+        script = """
+import builtins
+import cli_v2
+import os
+import sys
+
+original_import = builtins.__import__
+def observe(name, *args, **kwargs):
+    \"\"\"Stop at the exact point where a heavy model would be imported.\"\"\"
+    if name == "indextts.infer_v2":
+        raise AssertionError("Unexpected legacy engine import")
+    if name == "indextts.infer_v2_5":
+        assert os.environ["HF_HUB_CACHE"] == "/custom/hf-cache"
+        for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+            assert os.environ[key] == "1"
+        print("verified 2.5")
+        raise SystemExit(0)
+    return original_import(name, *args, **kwargs)
+
+builtins.__import__ = observe
+cli_v2.main(["--runtime_config", sys.argv[1], "-v", "voice.wav", "-t", "测试。"])
+raise AssertionError("Missing model import")
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "runtime.yaml"
+            config.write_text(VALID_CONFIG, encoding="utf-8")
+            env = dict(
+                os.environ,
+                HF_HUB_CACHE="/custom/hf-cache",
+                HF_HUB_OFFLINE="0",
+                TRANSFORMERS_OFFLINE="0",
+                HF_DATASETS_OFFLINE="0",
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(config)],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertIn("verified 2.5", result.stdout)
 
     def test_importing_infer_v2_forces_offline_flags_over_external_zeroes(
         self,

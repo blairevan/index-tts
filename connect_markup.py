@@ -1,12 +1,14 @@
 """Parse synthesis markup into subtitle-aligned forced segments."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import re
+import unicodedata
 
 
 logger = logging.getLogger(__name__)
 _NEW_MARKUP_VERSION = "26071300"
+_REPLACE_PREFIXES = ("[replace:", "\x01[replace:")
 _CJK_PATTERN = re.compile(r"[\u3400-\u9fff]+\Z")
 _CJK_CONNECT_SPAN_PATTERN = re.compile(r"[\u3400-\u9fff]{2,}")
 _BOUNDARY_TOKENS = {
@@ -44,6 +46,9 @@ class ForcedSegment:
     connect_spans: tuple[ConnectSpan, ...]
     alignment_text: str = ""
     alignment_source_offsets: tuple[int | None, ...] = ()
+    token_ids: tuple[int, ...] = ()
+    model_text: str = ""
+    _tokens: tuple["_MarkupToken", ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -53,9 +58,15 @@ class _MarkupToken:
     raw_text: str
     synthesis_text: str
     subtitle_text: str
+    model_text: str
     connect_text: str | None = None
     alignment_text: str = ""
     alignment_local_offsets: tuple[int | None, ...] = ()
+
+    @property
+    def has_speech(self) -> bool:
+        """Return whether this token can anchor a spoken subtitle."""
+        return any(char.isalnum() for char in self.synthesis_text)
 
 
 def _uses_new_markup(text: str, markup_version: str | None) -> bool:
@@ -136,6 +147,17 @@ def _extract_connect_text(
     return content
 
 
+def _is_pronunciation(raw_text: str) -> bool:
+    """Distinguish explicit pronunciation from replacement and plain text."""
+    return (
+        raw_text.startswith(("[", "\x01["))
+        and "|" in raw_text
+        and not raw_text.startswith(
+            ("[replace:", "\x01[replace:", "[connect:", "\x01[connect:")
+        )
+    )
+
+
 def _build_alignment_token(
     raw_text: str,
     synthesis_text: str,
@@ -143,14 +165,11 @@ def _build_alignment_token(
     connect_text: str | None,
 ) -> tuple[str, tuple[int | None, ...]]:
     """Build lexical alignment characters and synthesis offset mapping."""
-    is_pronunciation = (
-        "|" in raw_text
-        and not raw_text.startswith("[replace:")
-        and not raw_text.startswith("\x01[replace:")
-    )
-    if is_pronunciation:
+    if _is_pronunciation(raw_text):
         characters = "".join(
-            character for character in subtitle_text if _CJK_PATTERN.fullmatch(character)
+            character
+            for character in subtitle_text
+            if _CJK_PATTERN.fullmatch(character)
         )
         return characters, tuple(None for _character in characters)
     if connect_text is not None:
@@ -179,9 +198,7 @@ def _tokenize(
     markup_pattern = (
         re.compile(r"\x01\[.*?\x01\]", re.DOTALL)
         if is_new
-        else re.compile(
-            r"\[(?:replace:[^\]]+|connect:[^\]]+|[^\]]+\|[^\]]+)\]"
-        )
+        else re.compile(r"\[(?:replace:[^\]]+|connect:[^\]]+|[^\]]+\|[^\]]+)\]")
     )
     plain_pattern = re.compile(
         r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*|\r\n|\n|.",
@@ -190,16 +207,14 @@ def _tokenize(
     raw_tokens: list[str] = []
     cursor = 0
     for match in markup_pattern.finditer(text):
-        raw_tokens.extend(plain_pattern.findall(text[cursor:match.start()]))
+        raw_tokens.extend(plain_pattern.findall(text[cursor : match.start()]))
         raw_tokens.append(match.group(0))
         cursor = match.end()
     raw_tokens.extend(plain_pattern.findall(text[cursor:]))
 
     connect_prefix = "\x01[connect:" if is_new else "[connect:"
     connect_start_count = text.count(connect_prefix)
-    connect_token_count = sum(
-        token.startswith(connect_prefix) for token in raw_tokens
-    )
+    connect_token_count = sum(token.startswith(connect_prefix) for token in raw_tokens)
     if connect_start_count != connect_token_count:
         raise ValueError("Invalid or unclosed connect markup syntax.")
 
@@ -222,8 +237,23 @@ def _tokenize(
             subtitle_text,
             connect_text,
         )
+        model_text = synthesis_text
+        if _is_pronunciation(raw_token):
+            model_text = f"<{subtitle_text}|{synthesis_text.strip().upper()}>"
+        elif raw_token.startswith(_REPLACE_PREFIXES):
+            model_text = synthesis_text.strip()
+
+        # Preserve word boundaries before subtitle splitting and later regrouping.
+        if tokens and (
+            raw_token.startswith(_REPLACE_PREFIXES)
+            or tokens[-1].raw_text.startswith(_REPLACE_PREFIXES)
+        ):
+            boundary = tokens[-1].model_text[-1:] + model_text[:1]
+            if re.fullmatch(r"[A-Za-z0-9]{2}", boundary):
+                model_text = " " + model_text
         tokens.append(
             _MarkupToken(
+                model_text=model_text,
                 raw_text=raw_token,
                 synthesis_text=synthesis_text,
                 subtitle_text=subtitle_text,
@@ -233,6 +263,16 @@ def _tokenize(
             )
         )
     return tokens
+
+
+def replacement_alignment_text(text: str, markup_version: str | None) -> str:
+    """Keep punctuation and annotated words but use spoken replacements for WhisperX."""
+    return "".join(
+        token.synthesis_text.strip()
+        if token.raw_text.startswith(_REPLACE_PREFIXES)
+        else token.subtitle_text
+        for token in _tokenize(text, markup_version)
+    )
 
 
 def _build_segment(tokens: list[_MarkupToken]) -> ForcedSegment | None:
@@ -252,9 +292,7 @@ def _build_segment(tokens: list[_MarkupToken]) -> ForcedSegment | None:
     for token in tokens:
         if token.connect_text is not None:
             token_start = synthesis_cursor - leading_chars
-            sub_matches = list(
-                _CJK_CONNECT_SPAN_PATTERN.finditer(token.synthesis_text)
-            )
+            sub_matches = list(_CJK_CONNECT_SPAN_PATTERN.finditer(token.synthesis_text))
             is_pure_cjk = (
                 len(token.connect_text) >= 2
                 and _CJK_PATTERN.fullmatch(token.connect_text) is not None
@@ -277,12 +315,8 @@ def _build_segment(tokens: list[_MarkupToken]) -> ForcedSegment | None:
                 start_char = token_start + sub_match.start()
                 end_char = token_start + sub_match.end()
                 if start_char < 0 or end_char > len(synthesis_text):
-                    raise ValueError(
-                        "connect offsets are invalid after normalization."
-                    )
-                spans.append(
-                    ConnectSpan(sub_match.group(0), start_char, end_char)
-                )
+                    raise ValueError("connect offsets are invalid after normalization.")
+                spans.append(ConnectSpan(sub_match.group(0), start_char, end_char))
         alignment_characters.extend(token.alignment_text)
         alignment_source_offsets.extend(
             None
@@ -297,125 +331,91 @@ def _build_segment(tokens: list[_MarkupToken]) -> ForcedSegment | None:
         connect_spans=tuple(spans),
         alignment_text="".join(alignment_characters),
         alignment_source_offsets=tuple(alignment_source_offsets),
+        model_text="".join(token.model_text for token in tokens),
+        _tokens=tuple(tokens),
     )
 
 
-def _split_replace_token_by_sentences(
-    token: _MarkupToken,
-    max_char_len: int,
-) -> list[_MarkupToken]:
-    """Split an oversized replace token so each piece fits max_char_len.
+def _speech_atoms(tokens: list[_MarkupToken]) -> list[list[_MarkupToken]]:
+    """Keep punctuation attached to a spoken atom through both splitting passes."""
+    atoms: list[list[_MarkupToken]] = []
+    prefix: list[_MarkupToken] = []
+    open_quotes: set[str] = set()
+    for token in tokens:
+        if token.has_speech:
+            atoms.append([*prefix, token])
+            prefix = []
+            continue
+        raw = token.raw_text
+        opening = len(raw) == 1 and unicodedata.category(raw) in {"Ps", "Pi"}
+        if raw in {'"', "'"}:
+            opening = raw not in open_quotes
+            open_quotes.symmetric_difference_update({raw})
+        if opening or prefix or not atoms:
+            prefix.append(token)
+        else:
+            atoms[-1].append(token)
+    if atoms:
+        atoms[-1].extend(prefix)
+    return atoms
 
-    Strategy:
-    1. First try splitting at sentence boundaries (。，；！？) in both
-       subtitle and synthesis texts.  Only use this when the sentence
-       counts match exactly.
-    2. Fall back to proportional splitting: cut the synthesis text into
-       chunks of at most max_char_len characters, and split the
-       subtitle text at the same proportional positions.
+
+def _ends_clause(atom: list[_MarkupToken]) -> bool:
+    """Only trailing punctuation can end the current clause."""
+    for token in reversed(atom):
+        if token.has_speech:
+            return False
+        if token.raw_text in _BOUNDARY_TOKENS:
+            return True
+    return False
+
+
+def split_segment_at_boundary(segment: ForcedSegment) -> tuple[ForcedSegment, ...]:
+    """Bisect an oversized unit only between original visible markup atoms."""
+    tokens = [
+        part
+        for token in segment._tokens
+        for part in _split_replace_token_by_sentences(token)
+    ]
+    atoms = _speech_atoms(tokens)
+    if len(atoms) < 2:
+        return ()
+    middle = sum(len(atom) for atom in atoms[: len(atoms) // 2])
+    left = _build_segment(tokens[:middle])
+    right = _build_segment(tokens[middle:])
+    if left is None or right is None:
+        return ()
+    return left, right
+
+
+def _split_replace_token_by_sentences(token: _MarkupToken) -> list[_MarkupToken]:
+    """Split an oversized replacement only at matching sentence boundaries.
+
+    Proportional cuts could drop speech when the subtitle was much shorter.
+    Unmatched replacements remain atomic and must pass the model budget.
     """
-    _SENTENCE_RE = re.compile(r"(?<=[。，；！？])")
-
-    sub_parts = [p for p in _SENTENCE_RE.split(token.subtitle_text) if p.strip()]
-    syn_parts = [p for p in _SENTENCE_RE.split(token.synthesis_text) if p.strip()]
-
-    if len(sub_parts) == len(syn_parts) and len(sub_parts) > 1:
-        result: list[_MarkupToken] = []
-        for sub, syn in zip(sub_parts, syn_parts):
-            if len(sub.strip()) <= 0 or len(syn.strip()) <= 0:
-                continue
-            result.append(
-                _MarkupToken(
-                    raw_text="",
-                    synthesis_text=syn,
-                    subtitle_text=sub,
-                    connect_text=None,
-                    alignment_text="",
-                    alignment_local_offsets=(),
-                )
-            )
-        if result:
-            return result
-
-    # Fallback: proportional split
-    # Use max_char_len as the target chunk size to stay well under
-    # the 120-token per-segment limit.
-    chunk_size = max_char_len
-    sub_text = token.subtitle_text
-    syn_text = token.synthesis_text
-    sub_len = len(sub_text)
-    syn_len = len(syn_text)
-
-    if syn_len <= chunk_size:
+    if not token.raw_text.startswith(_REPLACE_PREFIXES):
         return [token]
-
-    result: list[_MarkupToken] = []
-    sub_pos = 0
-    syn_pos = 0
-    while syn_pos < syn_len:
-        syn_end = min(syn_pos + chunk_size, syn_len)
-        sub_end = min(sub_len, int(sub_len * syn_end / syn_len)) if syn_len > 0 else sub_len
-        sub_chunk = sub_text[sub_pos:sub_end]
-        syn_chunk = syn_text[syn_pos:syn_end]
-        if sub_chunk.strip() and syn_chunk.strip():
-            result.append(
-                _MarkupToken(
-                    raw_text="",
-                    synthesis_text=syn_chunk,
-                    subtitle_text=sub_chunk,
-                    connect_text=None,
-                    alignment_text="",
-                    alignment_local_offsets=(),
-                )
-            )
-        sub_pos = sub_end
-        syn_pos = syn_end
-
-    return result if result else [token]
-
-
-def _split_oversized_token(
-    token: _MarkupToken,
-    max_char_len: int,
-) -> list[_MarkupToken]:
-    """Split any oversized token whose synthesis_text is too long.
-
-    When a regular token's subtitle fits max_char_len but its synthesis_text
-    is unexpectedly long (e.g. math notation that expands when spoken), split
-    proportionally to keep synthesis_text chunks under max_char_len.
-    """
-    syn_text = token.synthesis_text
-    if len(syn_text) <= max_char_len * 3:
+    sentence = re.compile(r"(?<=[。，；！？])")
+    sub_parts = [p for p in sentence.split(token.subtitle_text) if p.strip()]
+    syn_parts = [p for p in sentence.split(token.synthesis_text) if p.strip()]
+    if len(sub_parts) != len(syn_parts) or len(sub_parts) < 2:
         return [token]
-
-    sub_text = token.subtitle_text
-    sub_len = len(sub_text)
-    syn_len = len(syn_text)
-    chunk_size = max_char_len
-
-    result: list[_MarkupToken] = []
-    sub_pos = 0
-    syn_pos = 0
-    while syn_pos < syn_len:
-        syn_end = min(syn_pos + chunk_size, syn_len)
-        sub_end = min(sub_len, int(sub_len * syn_end / syn_len)) if syn_len > 0 else sub_len
-        sub_chunk = sub_text[sub_pos:sub_end]
-        syn_chunk = syn_text[syn_pos:syn_end]
-        if sub_chunk.strip() and syn_chunk.strip():
-            result.append(
-                _MarkupToken(
-                    raw_text="",
-                    synthesis_text=syn_chunk,
-                    subtitle_text=sub_chunk,
-                    connect_text=None,
-                    alignment_text="",
-                    alignment_local_offsets=(),
-                )
+    parts: list[_MarkupToken] = []
+    model_parts = [p for p in sentence.split(token.model_text) if p.strip()]
+    for sub, syn, model in zip(sub_parts, syn_parts, model_parts, strict=True):
+        alignment, offsets = _build_alignment_token(token.raw_text, syn, sub, None)
+        parts.append(
+            _MarkupToken(
+                raw_text=token.raw_text,
+                synthesis_text=syn,
+                subtitle_text=sub,
+                model_text=model,
+                alignment_text=alignment,
+                alignment_local_offsets=offsets,
             )
-        sub_pos = sub_end
-        syn_pos = syn_end
-
-    return result if result else [token]
+        )
+    return parts
 
 
 def split_forced_segments(
@@ -426,78 +426,33 @@ def split_forced_segments(
     """Split before synthesis and retain exact connect character offsets."""
     if max_char_len <= 0:
         raise ValueError("--max_char_len must be positive.")
-    tokens = _tokenize(text, markup_version)
-    clauses: list[list[_MarkupToken]] = []
-    current_clause: list[_MarkupToken] = []
-    pending_boundary = False
-    _CLOSING_PUNCT = {"\"", "'", "”", "’", ")", "]", "}", "》", ">", "」", "』"}
-    
-    for token in tokens:
-        if pending_boundary and token.raw_text not in _BOUNDARY_TOKENS and token.raw_text not in _CLOSING_PUNCT:
-            if current_clause:
-                clauses.append(current_clause)
-            current_clause = []
-            pending_boundary = False
-            
-        current_clause.append(token)
-        if token.raw_text in _BOUNDARY_TOKENS:
-            pending_boundary = True
-            
-    if current_clause:
-        clauses.append(current_clause)
+    tokens: list[_MarkupToken] = []
+    for token in _tokenize(text, markup_version):
+        if (
+            len(token.subtitle_text.strip()) > max_char_len
+            or len(token.synthesis_text) > max_char_len * 3
+        ):
+            tokens.extend(_split_replace_token_by_sentences(token))
+        else:
+            tokens.append(token)
 
     segment_tokens: list[list[_MarkupToken]] = []
-    for clause in clauses:
-        current_tokens: list[_MarkupToken] = []
-        current_length = 0
-        for token in clause:
-            token_length = len(token.subtitle_text.strip())
-            if token_length > max_char_len and "|" in token.raw_text:
-                sub_tokens = _split_replace_token_by_sentences(token, max_char_len)
-                if len(sub_tokens) > 1:
-                   for sub_token in sub_tokens:
-                       sub_length = len(sub_token.subtitle_text.strip())
-                       if (
-                           current_tokens
-                           and current_length + sub_length > max_char_len
-                       ):
-                           segment_tokens.append(current_tokens)
-                           current_tokens = []
-                           current_length = 0
-                       current_tokens.append(sub_token)
-                       current_length += sub_length
-                   if current_tokens:
-                       segment_tokens.append(current_tokens)
-                       current_tokens = []
-                       current_length = 0
-                   continue
-            if len(token.synthesis_text) > max_char_len:
-                sub_tokens = _split_oversized_token(token, max_char_len)
-                if len(sub_tokens) > 1:
-                    for sub_token in sub_tokens:
-                        sub_length = len(sub_token.subtitle_text.strip())
-                        if (
-                            current_tokens
-                            and current_length + sub_length > max_char_len
-                        ):
-                            segment_tokens.append(current_tokens)
-                            current_tokens = []
-                            current_length = 0
-                        current_tokens.append(sub_token)
-                        current_length += sub_length
-                    if current_tokens:
-                        segment_tokens.append(current_tokens)
-                        current_tokens = []
-                        current_length = 0
-                    continue
-            if current_tokens and current_length + token_length > max_char_len:
-                segment_tokens.append(current_tokens)
-                current_tokens = []
-                current_length = 0
-            current_tokens.append(token)
-            current_length += token_length
-        if current_tokens:
+    current_tokens: list[_MarkupToken] = []
+    current_length = 0
+    for atom in _speech_atoms(tokens):
+        length = sum(len(part.subtitle_text.strip()) for part in atom)
+        if current_tokens and current_length + length > max_char_len:
             segment_tokens.append(current_tokens)
+            current_tokens = []
+            current_length = 0
+        current_tokens.extend(atom)
+        current_length += length
+        if _ends_clause(atom):
+            segment_tokens.append(current_tokens)
+            current_tokens = []
+            current_length = 0
+    if current_tokens:
+        segment_tokens.append(current_tokens)
 
     segments = [
         segment

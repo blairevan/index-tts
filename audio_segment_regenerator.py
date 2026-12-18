@@ -776,6 +776,7 @@ def _rebuild_regeneration_subtitles(
     assembly: SpliceAssembly,
     source_sample_rate: int,
     alignment_resolver: AlignmentResolver | None,
+    alignment_cleaner: SubtitleCleaner | None = None,
 ) -> tuple[list[SubtitleItem], list[dict[str, object]]]:
     """Rebuild subtitle timings and per-group metadata on the output sample axis."""
     rebuilt_subtitles: list[SubtitleItem] = []
@@ -810,12 +811,20 @@ def _rebuild_regeneration_subtitles(
         timing_method = "pronunciation_weight_fallback"
         if alignment_resolver is not None and len(sentence_texts) > 1:
             try:
+                alignment_texts = sentence_texts
+                if alignment_cleaner is not None:
+                    spoken = (
+                        [alignment_cleaner(item) for item in request.text]
+                        if isinstance(request.text, list)
+                        else alignment_cleaner(request.text)
+                    )
+                    alignment_texts = tuple(
+                        _split_sentence_text(spoken, len(sentence_texts))
+                    )
                 candidate_timings = alignment_resolver(
                     generated.segment_paths[group_index],
-                    "".join(request.text)
-                    if isinstance(request.text, list)
-                    else request.text,
-                    sentence_texts,
+                    "".join(alignment_texts),
+                    alignment_texts,
                     generated_samples,
                     source_sample_rate,
                 )
@@ -920,6 +929,7 @@ def regenerate_audio_segments(
     segment_generator: SegmentGenerator,
     subtitle_cleaner: SubtitleCleaner,
     alignment_resolver: AlignmentResolver | None = None,
+    alignment_cleaner: SubtitleCleaner | None = None,
 ) -> RegenerationResult:
     """Generate, align, splice, and publish each requested artifact atomically."""
     validate_regeneration_paths(options)
@@ -963,6 +973,7 @@ def regenerate_audio_segments(
             assembly,
             source_sample_rate,
             alignment_resolver,
+            alignment_cleaner,
         )
         temp_outputs = _write_temporary_outputs(
             temp_dir,
@@ -1156,8 +1167,10 @@ def _write_temporary_outputs(
     if not isinstance(waveform, torch.Tensor):
         raise ValueError("Audio output requires a waveform tensor.")
     temp_outputs: dict[str, str] = {}
+    from indextts.utils.common import reserve_headroom
+
     temp_audio = os.path.join(temp_dir, "repaired.mp3")
-    torchaudio.save(temp_audio, waveform, sample_rate)
+    torchaudio.save(temp_audio, reserve_headroom(waveform), sample_rate)
     temp_outputs[options.output_audio] = temp_audio
     if options.output_srt is not None:
         temp_srt = os.path.join(temp_dir, "repaired.srt")
@@ -1213,10 +1226,13 @@ def _format_srt_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{milliseconds:03d}"
 
 
-def _publish_outputs(temp_outputs: dict[str, str]) -> None:
+def _publish_outputs(
+    temp_outputs: dict[str, str], *, replace_existing: bool = False
+) -> None:
     """Atomically replace each staged artifact and roll back this process on failure."""
     staged: list[tuple[Path, Path]] = []
-    published: list[Path] = []
+    attempted: list[tuple[Path, Path]] = []
+    backups: dict[Path, Path] = {}
     try:
         for output_path, temp_path in temp_outputs.items():
             destination = Path(output_path)
@@ -1236,14 +1252,37 @@ def _publish_outputs(temp_outputs: dict[str, str]) -> None:
                     shutil.copymode(temp_path, staging_path)
                     os.fsync(staging_file.fileno())
         for staging_path, destination in staged:
+            if destination.exists():
+                if not replace_existing or destination.is_symlink():
+                    raise ValueError(f"Output path already exists: {destination}")
+                with tempfile.NamedTemporaryFile(
+                    dir=destination.parent, suffix=".bak", delete=False
+                ) as backup:
+                    backups[destination] = Path(backup.name)
+                shutil.copy2(destination, backups[destination])
+            # A signal can arrive after rename succeeds, before Python resumes.
+            attempted.append((staging_path, destination))
             os.replace(staging_path, destination)
-            published.append(destination)
         for temp_path in temp_outputs.values():
             Path(temp_path).unlink(missing_ok=True)
-    except Exception:
-        for destination in published:
-            destination.unlink(missing_ok=True)
+    except BaseException:
+        restore_errors: list[OSError] = []
+        for staging_path, destination in reversed(attempted):
+            if staging_path.exists():
+                continue
+            try:
+                if destination in backups:
+                    # Preserve failed backups and still restore the other files.
+                    os.replace(backups.pop(destination), destination)
+                else:
+                    destination.unlink(missing_ok=True)
+            except OSError as exc:
+                restore_errors.append(exc)
+        if restore_errors:
+            raise OSError(f"Output restoration failed: {restore_errors}")
         raise
     finally:
+        for path in backups.values():
+            path.unlink(missing_ok=True)
         for staging_path, _destination in staged:
             staging_path.unlink(missing_ok=True)

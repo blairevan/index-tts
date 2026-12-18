@@ -3,12 +3,28 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import subprocess
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
+
+import numpy as np
+
+
+def script_language(text: str) -> str | None:
+    """Classify letter-bearing runs without assigning a language to digits."""
+    has_latin = False
+    for char in text:
+        if char.isalpha():
+            if not unicodedata.name(char, "").startswith("LATIN "):
+                return "zh"
+            has_latin = True
+    return "en" if has_latin else None
 
 
 @dataclass(frozen=True)
@@ -29,12 +45,72 @@ class WhisperXAligner:
         language: str,
         device: str,
         model_name: str,
+        normalize: Callable[[str], str] = str.lower,
+        english_model: Path | None = None,
     ) -> None:
         """Store explicit language and device settings without loading a model."""
         self.runtime_dir = Path(runtime_dir).expanduser().resolve()
         self.language = language
         self.device = device
         self.model_name = str(Path(model_name).expanduser().resolve())
+        self.normalize = normalize
+        self.english_model = english_model
+
+    def _spoken_text(self, text: str) -> str:
+        """Retain lexical words, never pronunciation codes or sentence punctuation."""
+        spoken = re.sub(r"<([^|<>]+)\|[^<>]+>", r"\1", self.normalize(text))
+        if self.language == "en":
+            spoken = spoken.lower().replace("’", "'")
+            return " ".join(re.findall(r"[a-z]+(?:'[a-z]+)*", spoken))
+        return "".join(c for c in spoken if c.isalpha())
+
+    def align_sentences(
+        self,
+        audio_path: str,
+        texts: Sequence[str],
+        start: float,
+        end: float,
+        *,
+        audio: tuple[np.ndarray, int] | None = None,
+    ) -> tuple[tuple[float, float], ...]:
+        """Align a group once and share its internal cuts between adjacent cues."""
+        if self.english_model and script_language(" ".join(texts)) == "en":
+            english_run = WhisperXAligner(
+                self.runtime_dir,
+                "en",
+                self.device,
+                str(self.english_model),
+                self.normalize,
+            )
+            return english_run.align_sentences(
+                audio_path, texts, start, end, audio=audio
+            )
+        units = [self._spoken_text(text) for text in texts]
+        if not all(units):
+            raise ValueError("Sentence alignment text must not be blank.")
+        english = self.language == "en"
+        transcript = (" " if english else "").join(units)
+        characters = self.align(audio_path, transcript, start, end)
+        # Spaces help the English CTC model but need not have their own timestamps.
+        spans = build_sentence_boundaries(
+            [unit.replace(" ", "") for unit in units],
+            characters,
+            audio_start=start,
+            audio_end=end,
+        )
+        result = list(spans)
+        for i, ((left, stop), (onset, right)) in enumerate(zip(spans, spans[1:])):
+            if english:
+                cut = (stop + onset) / 2
+            elif self.language == "zh" and audio is not None:
+                cut = _pause_center(*audio, left, onset, right)
+                if cut is None:
+                    continue
+            else:
+                continue
+            result[i] = (result[i][0], cut)
+            result[i + 1] = (cut, right)
+        return tuple(result)
 
     def _resolve_runtime_command(self) -> tuple[Path, Path]:
         """Validate offline runtime components and return interpreter and script."""
@@ -129,6 +205,31 @@ class WhisperXAligner:
         return characters
 
 
+def _pause_center(
+    samples: np.ndarray, rate: int, left: float, onset: float, right: float
+) -> float | None:
+    """Locate a sustained pause immediately around a Mandarin CTC onset."""
+    # Keep adjacent search windows disjoint even for very short cues.
+    start = round(max((left + onset) / 2, onset - 0.65) * rate)
+    end = round(min((onset + right) / 2, onset + 0.25) * rate)
+    frame = round(rate * 0.01)
+    region = samples[start:end]
+    # Require 150 ms of quiet to avoid moving a cut into a short consonant gap.
+    min_frames = 15
+    if frame < 1 or len(region) < min_frames * frame:
+        return None
+    frames = region[: len(region) // frame * frame].reshape(-1, frame)
+    peak = float(np.max(np.abs(frames)))
+    quiet = np.mean(frames**2, axis=1) < (peak * 0.025) ** 2
+    edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+    for lo, hi in reversed(edges.reshape(-1, 2)):
+        a, b = (start + lo * frame) / rate, (start + hi * frame) / rate
+        # CTC can absorb the next syllable into the preceding Mandarin character.
+        if hi - lo >= min_frames and a - 0.04 <= onset <= b + 0.32:
+            return float((a + b) / 2)
+    return None
+
+
 def _parse_characters(payload: object) -> tuple[AlignedCharacter, ...]:
     """Extract valid character timestamps from WhisperX alignment JSON."""
     if not isinstance(payload, dict):
@@ -159,6 +260,9 @@ def _parse_characters(payload: object) -> tuple[AlignedCharacter, ...]:
 def build_sentence_boundaries(
     sentence_alignment_texts: Sequence[str],
     characters: Sequence[AlignedCharacter],
+    *,
+    audio_start: float = 0.0,
+    audio_end: float | None = None,
 ) -> tuple[tuple[float, float], ...]:
     """Map aligned characters back to sentence-level timestamp boundaries."""
     expected = "".join(sentence_alignment_texts)
@@ -173,8 +277,17 @@ def build_sentence_boundaries(
         sentence_characters = timed[cursor : cursor + len(text)]
         if "".join(item.character for item in sentence_characters) != text:
             raise ValueError("WhisperX character sequence differs from expected text.")
-        boundaries.append(
-            (sentence_characters[0].start, sentence_characters[-1].end)
-        )
+        start, end = sentence_characters[0].start, sentence_characters[-1].end
+        if not math.isfinite(start) or not math.isfinite(end):
+            raise ValueError("Non-finite WhisperX sentence timestamp.")
+        if audio_end is not None and end > audio_end:
+            # The last CTC frame can extend 20 ms past the WAV, plus ms rounding.
+            if cursor + len(text) != len(timed) or end - audio_end > 0.021:
+                raise ValueError("WhisperX sentence exceeds the requested audio.")
+            end = audio_end
+        previous_end = boundaries[-1][1] if boundaries else audio_start
+        if start < previous_end - 0.0005 or end <= max(previous_end, start):
+            raise ValueError("Invalid WhisperX sentence interval.")
+        boundaries.append((max(previous_end, start), end))
         cursor += len(text)
     return tuple(boundaries)

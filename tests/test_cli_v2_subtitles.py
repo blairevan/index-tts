@@ -183,14 +183,14 @@ class CLIConfigurationTests(unittest.TestCase):
 
         aligned_paths: list[str] = []
 
-        class FakeAligner:
+        class FakeAligner(cli_v2.WhisperXAligner):
             """Return complete deterministic timings for the generated text."""
 
             def align(self, audio_path, text, start, end):
                 """Capture the retained WAV path and align every input character."""
                 self.assertTrue(Path(audio_path).is_file())
                 self.assertEqual("replacement_1.wav", Path(audio_path).name)
-                self.assertEqual("新一。新二。", text)
+                self.assertEqual("新一新二", text)
                 self.assertEqual(0.0, start)
                 self.assertEqual(2.0, end)
                 aligned_paths.append(audio_path)
@@ -239,7 +239,7 @@ class CLIConfigurationTests(unittest.TestCase):
                 """Materialize the continuous replacement WAV."""
                 torchaudio.save(kwargs["output_path"], torch.ones(1, 32000), 16000)
 
-            fake_aligner = FakeAligner()
+            fake_aligner = FakeAligner(".", "zh", "cpu", ".")
             fake_aligner.assertTrue = self.assertTrue
             fake_aligner.assertEqual = self.assertEqual
             with patch.object(
@@ -287,6 +287,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
         active_start_seconds: float | None = 0.0,
         stretched_frames: int | None = None,
         subtitle_offset: str = "0",
+        task_language: str | None = None,
     ) -> tuple[list[dict[str, object]], dict[str, object]]:
         """Run the legacy action pipeline with deterministic audio doubles."""
 
@@ -303,6 +304,14 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
 
         class FakeTTS:
             """Materialize one second of audio for every text action."""
+
+            tokenizer = (
+                types.SimpleNamespace(
+                    lang=task_language, capacity=600, encode_segment=lambda text: (2, 3)
+                )
+                if task_language is not None
+                else None
+            )
 
             def infer(self, **kwargs):
                 """Register the generated segment and its model timestamp."""
@@ -454,6 +463,42 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             [{"start": 0.3, "end": 1.1, "text": "第一句。"}],
             timestamps,
         )
+
+    def test_chinese_auto_keeps_internal_cuts_and_explicit_pause(self) -> None:
+        """A 284 ms initial onset must not advance unrelated Chinese cue boundaries."""
+        for second in ("步子怎么迈。", "Good morning."):
+            with self.subTest(second=second):
+                rows, evidence = self._run_characterized_action_pipeline(
+                    actions=[("text", "面具。"), ("pause", 0.5), ("text", second)],
+                    leading_silence=300.0,
+                    trailing_silence=300.0,
+                    active_start_seconds=0.284,
+                    subtitle_offset="auto",
+                    task_language="zh",
+                )
+                self.assertEqual(
+                    [(0.3, 1.3), (1.8, 2.8)],
+                    [(row["start"], row["end"]) for row in rows],
+                )
+                self.assertEqual([(0.3, 0.3)], evidence["padding_calls"])
+
+    def test_english_auto_and_chinese_manual_still_advance(self) -> None:
+        """English uses the measured onset and explicit milliseconds take precedence."""
+        for language, offset, texts, expected in [
+            ("en", "auto", ("Hello.", "Next."), [(0.3, 1.016), (1.016, 2.016)]),
+            ("zh", "120", ("你好。", "再见。"), [(0.3, 1.18), (1.18, 2.18)]),
+            ("zh", "-50", ("你好。", "再见。"), [(0.3, 1.35), (1.35, 2.35)]),
+        ]:
+            with self.subTest(language=language, offset=offset):
+                rows, _ = self._run_characterized_action_pipeline(
+                    actions=[("text", text) for text in texts],
+                    leading_silence=300.0,
+                    trailing_silence=300.0,
+                    active_start_seconds=0.284,
+                    subtitle_offset=offset,
+                    task_language=language,
+                )
+                self.assertEqual(expected, [(r["start"], r["end"]) for r in rows])
 
     def test_summarizes_waveform_activity_for_timing_diagnostics(self) -> None:
         """Report actual non-silent waveform bounds without changing the audio."""
@@ -649,7 +694,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             max_synthesis_chars=120,
         )
 
-        class OffsetFakeAligner:
+        class OffsetFakeAligner(cli_v2.WhisperXAligner):
             """Return character timestamps with a measurable leading interval."""
 
             def align(self, *_args):
@@ -671,7 +716,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
                 current_time=0.0,
                 generated_duration=1.7,
                 audio_path="generated.wav",
-                alignment_resolver=OffsetFakeAligner(),
+                alignment_resolver=OffsetFakeAligner(".", "zh", "cpu", "."),
             )
 
         self.assertEqual(
@@ -695,7 +740,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             max_synthesis_chars=120,
         )
 
-        class FakeAligner:
+        class FakeAligner(cli_v2.WhisperXAligner):
             """Return known character boundaries without starting WhisperX."""
 
             def align(self, *_args):
@@ -715,7 +760,7 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             current_time=0.0,
             generated_duration=1.5,
             audio_path="generated.wav",
-            alignment_resolver=FakeAligner(),
+            alignment_resolver=FakeAligner(".", "zh", "cpu", "."),
         )
 
         self.assertEqual(
@@ -842,10 +887,19 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
 
         generated_frames = {}
         torch_stub = types.ModuleType("torch")
-        torch_stub.cat = lambda waveforms, dim: waveforms[0]
+
+        def concatenate_waveforms(waveforms, dim):
+            """Preserve both actions on the simulated output timeline."""
+            self.assertEqual(dim, -1)
+            result = FakeWaveform()
+            result.shape = (1, sum(waveform.shape[-1] for waveform in waveforms))
+            return result
+
+        torch_stub.cat = concatenate_waveforms
         torchaudio_stub = types.ModuleType("torchaudio")
-        torchaudio_stub.load = lambda path: (FakeWaveform(), 22050)
-        torchaudio_stub.save = lambda *_args, **_kwargs: None
+        saved = {}
+        torchaudio_stub.load = lambda path: (saved.get(path, FakeWaveform()), 22050)
+        torchaudio_stub.save = lambda path, waveform, rate: saved.update({path: waveform})
 
         with tempfile.TemporaryDirectory() as temp_dir:
             debug_root = Path(temp_dir) / "output_connect_debug"
@@ -950,14 +1004,18 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             output_path = temp_path / "output.mp3"
             output_srt = temp_path / "output.srt"
             source_audio.write_bytes(b"audio")
-            source_subtitle.write_text("subtitle", encoding="utf-8")
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n测试。\n", encoding="utf-8"
+            )
             voice.write_bytes(b"voice")
-            infer_module = types.ModuleType("indextts.infer_v2")
+            config_path = temp_path / "runtime.yaml"
+            config_path.write_text(RUNTIME_CONFIG, encoding="utf-8")
+            infer_module = types.ModuleType("indextts.infer_v2_5")
             infer_module.IndexTTS2 = FakeTTS
             captured = StringIO()
             captured_errors = StringIO()
 
-            with patch.dict(sys.modules, {"indextts.infer_v2": infer_module}), patch.object(
+            with patch.dict(sys.modules, {"indextts.infer_v2_5": infer_module}), patch.object(
                 cli_v2,
                 "regenerate_audio_segments",
                 side_effect=invoke_segment_generator,
@@ -968,6 +1026,8 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             ), self.assertRaises(SystemExit) as raised:
                 cli_v2.main(
                     [
+                        "--runtime_config",
+                        str(config_path),
                         "--source_audio",
                         str(source_audio),
                         "--source_subtitle",
@@ -1028,12 +1088,16 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             output_path = temp_path / "output.mp3"
             output_srt = temp_path / "output.srt"
             source_audio.write_bytes(b"audio")
-            source_subtitle.write_text("subtitle", encoding="utf-8")
+            source_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n测试。\n", encoding="utf-8"
+            )
             voice.write_bytes(b"voice")
-            infer_module = types.ModuleType("indextts.infer_v2")
+            config_path = temp_path / "runtime.yaml"
+            config_path.write_text(RUNTIME_CONFIG, encoding="utf-8")
+            infer_module = types.ModuleType("indextts.infer_v2_5")
             infer_module.IndexTTS2 = FakeTTS
 
-            with patch.dict(sys.modules, {"indextts.infer_v2": infer_module}), patch.object(
+            with patch.dict(sys.modules, {"indextts.infer_v2_5": infer_module}), patch.object(
                 cli_v2,
                 "concatenate_audio_actions",
                 side_effect=capture_concatenate,
@@ -1048,6 +1112,8 @@ class PreSynthesisSubtitleTests(unittest.TestCase):
             ), redirect_stdout(StringIO()):
                 cli_v2.main(
                     [
+                        "--runtime_config",
+                        str(config_path),
                         "--source_audio",
                         str(source_audio),
                         "--source_subtitle",

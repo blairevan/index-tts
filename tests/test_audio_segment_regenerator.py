@@ -418,6 +418,65 @@ class PublicationTests(unittest.TestCase):
             self.assertFalse(temporary_output.exists())
             self.assertEqual([], list(destination.parent.glob(".output.mp3.*.tmp")))
 
+    def test_full_synthesis_restores_previous_set_on_interrupted_write(self) -> None:
+        """A failure on the last output must restore both already replaced files."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {}
+            for ext in ("mp3", "srt", "json"):
+                target, source = root / f"track.{ext}", root / f"new.{ext}"
+                target.write_text("old " + ext)
+                source.write_text("new " + ext)
+                files[str(target)] = str(source)
+            replace = os.replace
+
+            def interrupt(source, target):
+                """Reject only the final publish, allowing restoration."""
+                if Path(target).suffix == ".json":
+                    raise OSError("publication interrupted")
+                replace(source, target)
+
+            with patch("audio_segment_regenerator.os.replace", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "publication interrupted"):
+                    _publish_outputs(files, replace_existing=True)
+            for path in map(Path, files):
+                self.assertEqual(path.read_text(), "old " + path.suffix[1:])
+            self.assertFalse(list(root.glob("*.bak")))
+            self.assertFalse(list(root.glob(".*.tmp")))
+
+    def test_interrupt_after_successful_rename_restores_output(self) -> None:
+        """Cover interruption between a successful rename and Python control return."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp3"
+            destination = root / "target.mp3"
+            replace = os.replace
+
+            def interrupt_after_replace(staged, target):
+                """Allow the first rename and raise before the caller resumes."""
+                replace(staged, target)
+                if Path(staged).suffix == ".tmp":
+                    raise KeyboardInterrupt
+
+            for existing in (False, True):
+                source.write_bytes(b"new")
+                if existing:
+                    destination.write_bytes(b"old")
+                with (
+                    self.subTest(existing=existing),
+                    patch(
+                        "audio_segment_regenerator.os.replace",
+                        side_effect=interrupt_after_replace,
+                    ),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    _publish_outputs(
+                        {str(destination): str(source)}, replace_existing=existing
+                    )
+                self.assertEqual(existing, destination.exists())
+                if existing:
+                    self.assertEqual(destination.read_bytes(), b"old")
+
     def test_later_replace_failure_rolls_back_outputs_and_staging(self) -> None:
         """Remove earlier publications and every staging file after later failure."""
         with tempfile.TemporaryDirectory() as temp_dir:

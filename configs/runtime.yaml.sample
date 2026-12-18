@@ -4,6 +4,8 @@ huggingface:
 
 whisperx:
   runtime_dir: /root/digital_human/whisperx
+  # With language zh, English tasks use the sibling models/en directory.
+  # Prepare both models offline. --whisperx_model overrides the selected path.
   model_dir: /root/digital_human/whisperx/models/zh
   language: zh
   device: cuda

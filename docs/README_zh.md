@@ -379,6 +379,7 @@ FunASR 的 `model_revision` 会原样传入时间戳模型初始化，用于固�
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-12-18 11:17:27 +08:00 | 说明中文、混读与纯英文任务的自动字幕偏移规则，保留手动毫秒偏移和首尾静音。 |
 | 2026-08-10 | 修复相邻替换片段共享 overlap 的累计偏移，并将正式输出改为目标目录 staging 后逐文件原子替换，同时保留源 artifact 权限位。 |
 | 2026-08-10 | 增加严格本地运行时 YAML，记录 CLI、环境变量与 YAML 的覆盖顺序，并将 FunASR revision 纳入配置。 |
 | 2026-08-08 | 拆分边界静音控制，移除 `--boundary_silence` 并不做向下兼容；改用 `--leading_silence`（开篇静音，默认 300 毫秒）与 `--trailing_silence`（结尾静音，默认 300 毫秒）分别控制音频首尾静音时长。同时支持 `--subtitle_offset` 毫秒级字幕时间偏移校准。 |
@@ -416,7 +417,7 @@ uv run python cli_v2.py \
 - `--debug_segments_dir`：调试目录，默认自动使用与输出音频同目录的 `<输出文件名>_debug_segments/`；保存每个 TTS 替换片段和最终拼接前所有 source/replacement piece 的 WAV 与 JSON 元数据。显式传参可覆盖默认目录。
 - `--leading_silence`：在生成音频的开头填充指定毫秒数的绝对无声静音（默认 `300` 毫秒），首句字幕起点会相应向后顺延。
 - `--trailing_silence`：在生成音频的结尾填充指定毫秒数的绝对无声静音（默认 `300` 毫秒），不改变字幕起止时间。
-- `--subtitle_offset`：字幕时间偏移量（毫秒，默认 `auto`）。当为 `auto` 时，会自动捕捉首个音频切片真实发音起点 `active_start` 并在生成字幕时完成毫秒级自动回挪补偿（第一句字幕起点保留不变，第一句终点及后续所有字幕起止时间统一扣减），用于抵消 CTC 强制对齐模型的系统性滞后延迟。
+- `--subtitle_offset` 默认为 `auto`。整段合成时，中文任务（含中英混读）直接使用对齐后的时间，纯英文任务继续按首段的 `active_start` 提前字幕。显式传入毫秒数对两种语言均生效，正值提前、负值延后、`0` 表示不偏移。偏移保留第一条字幕起点，作用于第一条终点及后续字幕起止时间。音频首尾静音仍由 `--leading_silence` 和 `--trailing_silence` 控制。
 - `--speed`：仅用于原有整段合成模式；局部重合成从每个片段读取 `speechSpeed`。
 - `--voice`、`--emo`、`--alpha`、`--emo_text`、`--max_tokens` 和 `--markup_version`：沿用现有含义，仅作用于新片段。
 - `--max_char_len`：只控制生成前字幕语义单元的最大显示长度；所有单元在一次 IndexTTS 任务中作为强制 segments 生成，字幕使用模型返回的真实 segment 时间戳，不参与生成后时间拆分。

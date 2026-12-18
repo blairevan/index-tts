@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -12,10 +13,12 @@ if TYPE_CHECKING:
     import torch
 
 from audio_segment_regenerator import (
+    _publish_outputs,
     RegenerationOptions,
     ReplacementRequest,
     build_weighted_sentence_timings,
     SentenceTiming,
+    load_subtitles,
     parse_replacements,
     regenerate_audio_segments,
     resolve_debug_segments_dir,
@@ -28,15 +31,25 @@ from connect_candidate_selector import (
     ConnectSelectionOptions,
     FunASRAligner,
 )
-from connect_markup import ForcedSegment, split_forced_segments
+from connect_markup import (
+    ForcedSegment,
+    replacement_alignment_text,
+    split_forced_segments,
+    split_segment_at_boundary,
+)
 from connect_waveform_processor import ConservativeProcessingOptions
 from runtime_config import (
     RuntimeConfig,
     apply_offline_environment,
     load_runtime_config,
 )
-from tokenizer_contract import TextTokenCounter, count_model_tokens
-from whisperx_alignment import WhisperXAligner, build_sentence_boundaries
+from tokenizer_contract import (
+    SegmentEncoder,
+    TextTokenCounter,
+    count_model_tokens,
+    validate_token_ids,
+)
+from whisperx_alignment import WhisperXAligner, script_language
 
 MAX_TEXT_TOKENS_PER_SEGMENT = 120
 DEFAULT_RUNTIME_CONFIG_PATH = (
@@ -288,6 +301,7 @@ def _merge_forced_segments(units: list[ForcedSegment]) -> ForcedSegment:
         synthesis_offset += len(unit.synthesis_text)
     return ForcedSegment(
         synthesis_text="".join(synthesis_parts),
+        model_text="".join(unit.model_text for unit in units).strip(),
         subtitle_text="".join(subtitle_parts),
         connect_spans=tuple(connect_spans),
         alignment_text="".join(alignment_parts),
@@ -295,75 +309,109 @@ def _merge_forced_segments(units: list[ForcedSegment]) -> ForcedSegment:
     )
 
 
+def _ends_english_sentence(text: str) -> bool:
+    """Recognize a closing mark, excluding common titles and dotted initials."""
+    tail = text.rstrip(" \t\r\n\"'”’)]}")
+    if not tail.endswith((".", "!", "?", "。", "！", "？")):
+        return False
+    last = tail.rsplit(maxsplit=1)[-1].lower()
+    if last in {"mr.", "mrs.", "ms.", "dr.", "prof."}:
+        return False
+    return not (last.endswith(".") and all(
+        len(part) == 1 and part.isalpha() for part in last[:-1].split(".")
+    ))
+
+
+def _needs_language_boundary(left: str, right: str) -> bool:
+    """Keep a Chinese CTC cut away from Latin words and trailing list numbers."""
+    before, after = script_language(left), script_language(right)
+    if before and after and before != after:
+        return True
+    if left.endswith(("。", "！", "？")) and re.fullmatch(r"\d+\.", right.strip()):
+        return True
+    if before == after == "zh":
+        return bool(re.match(r"\s*[a-zA-Z]", right) or re.search(r"[a-zA-Z][。！？]$", left))
+    return False
+
+
 def build_coherent_synthesis_groups(
     units: list[ForcedSegment],
     max_synthesis_chars: int | None = None,
-    tokenizer=None,
+    tokenizer: SegmentEncoder | TextTokenCounter | None = None,
     max_tokens: int = MAX_TEXT_TOKENS_PER_SEGMENT,
 ) -> list[CoherentSynthesisGroup]:
-    """Pack adjacent subtitle units without exceeding the model token limit."""
-    if tokenizer is None and (max_synthesis_chars is None or max_synthesis_chars <= 0):
-        raise ValueError("Maximum coherent synthesis length must be positive.")
-    if tokenizer is not None and max_tokens <= 0:
-        raise ValueError("Maximum synthesis token count must be positive.")
+    """Pack adjacent subtitle units and retain the final group's prefixed IDs."""
+    if tokenizer is None:
+        if max_synthesis_chars is None or max_synthesis_chars <= 0:
+            raise ValueError("Maximum coherent synthesis length must be positive.")
+        limit = max_synthesis_chars
+    else:
+        limit = max_tokens
+        if isinstance(tokenizer, SegmentEncoder):
+            limit = min(limit, MAX_TEXT_TOKENS_PER_SEGMENT, tokenizer.capacity - 2)
+        if limit <= 0:
+            raise ValueError("Maximum synthesis token count must be positive.")
 
-    def exceeds_limit(candidate: list[ForcedSegment]) -> bool:
-        """Check a candidate group against the configured character or token limit."""
-        merged = _merge_forced_segments(candidate)
+    def measure(segment: ForcedSegment) -> tuple[ForcedSegment, int]:
+        """Measure the complete candidate with one language prefix per group."""
+        if isinstance(tokenizer, SegmentEncoder):
+            ids = tokenizer.encode_segment(segment.model_text)
+            if len(ids) <= limit:
+                segment = replace(segment, token_ids=validate_token_ids(ids, limit))
+            return segment, len(ids)
         if tokenizer is not None:
-            return count_model_tokens(tokenizer, merged.synthesis_text) > max_tokens
-        return len(merged.synthesis_text) > max_synthesis_chars
+            return segment, count_model_tokens(tokenizer, segment.synthesis_text)
+        return segment, len(segment.synthesis_text)
 
     groups: list[CoherentSynthesisGroup] = []
-    current_units: list[ForcedSegment] = []
-    current_length = 0
-    for unit in units:
-        unit_length = len(unit.synthesis_text)
-        candidate_units = [*current_units, unit]
-        if current_units and exceeds_limit(candidate_units):
-            groups.append(
-                CoherentSynthesisGroup(
-                    segment=_merge_forced_segments(current_units),
-                    subtitle_units=tuple(current_units),
-                )
-            )
-            current_units = []
-            current_length = 0
-            candidate_units = [unit]
-        if exceeds_limit(candidate_units):
-            sub_units = split_forced_segments(unit.synthesis_text, max_char_len=30)
-            if len(sub_units) > 1:
-                sub_groups = build_coherent_synthesis_groups(
-                    sub_units,
-                    max_synthesis_chars=max_synthesis_chars,
-                    tokenizer=tokenizer,
-                    max_tokens=max_tokens,
-                )
-                groups.extend(sub_groups)
-                continue
-            limit_description = (
-                f"{max_tokens} tokens"
-                if tokenizer is not None
-                else f"{max_synthesis_chars} characters"
-            )
+    pending = list(reversed(units))
+    prefer_sentences = getattr(tokenizer, "lang", None) == "en"
+    complete: CoherentSynthesisGroup | None = None
+    current: CoherentSynthesisGroup | None = None
+    while pending:
+        unit = pending.pop()
+        # Keep English years out of the Chinese normalizer and give each
+        # language run its own audio timeline.
+        if (
+            current is not None
+            and getattr(tokenizer, "lang", None) == "zh"
+            and _needs_language_boundary(current.segment.model_text, unit.model_text)
+        ):
+            groups.append(current)
+            current = None
+        previous = current.subtitle_units if current is not None else ()
+        candidate = [*previous, unit]
+        merged, length = measure(_merge_forced_segments(candidate))
+        if length <= limit:
+            current = CoherentSynthesisGroup(merged, tuple(candidate))
+            if prefer_sentences and _ends_english_sentence(unit.model_text):
+                complete = current
+            continue
+        if current is not None:
+            # Keep the last complete sentence and repack only the unfinished tail.
+            # Without a fitting sentence end, split the long sentence as before.
+            chosen = complete or current
+            groups.append(chosen)
+            pending.extend(reversed(candidate[len(chosen.subtitle_units) :]))
+            complete = None
+            current = None
+            continue
+        pieces = split_segment_at_boundary(unit)
+        if not pieces:
+            metric = "tokens" if tokenizer is not None else "characters"
             raise ValueError(
-                f"One synthesis unit exceeds the internal limit of {limit_description}."
+                f"Synthesis group {len(groups) + 1} contains an indivisible unit "
+                f"of {length} {metric}, exceeding the limit of {limit}."
             )
-        current_units.append(unit)
-        current_length += unit_length
-    if current_units:
-        groups.append(
-            CoherentSynthesisGroup(
-                segment=_merge_forced_segments(current_units),
-                subtitle_units=tuple(current_units),
-            )
-        )
+        pending.extend(reversed(pieces))
+    if current is not None:
+        groups.append(current)
     return groups
 
 
 def build_synthesis_action_plans(
     actions: Sequence[tuple[str, str | float]],
-    tokenizer: TextTokenCounter | None,
+    tokenizer: SegmentEncoder | TextTokenCounter | None,
     max_char_len: int,
     markup_version: str | None,
     max_tokens: int,
@@ -456,6 +504,7 @@ def build_coherent_group_subtitles(
     audio_path: str,
     alignment_resolver: WhisperXAligner | None = None,
     round_timestamps: bool = True,
+    audio=None,
 ):
     """Build readable subtitle boundaries from continuous group durations."""
     if len(groups) != len(group_timestamps):
@@ -483,19 +532,16 @@ def build_coherent_group_subtitles(
         boundaries = None
         if alignment_resolver is not None and len(group.subtitle_units) > 1:
             alignment_texts = [
-                unit.alignment_text for unit in group.subtitle_units
+                unit.model_text for unit in group.subtitle_units
             ]
             if all(alignment_texts):
                 try:
-                    characters = alignment_resolver.align(
+                    raw_boundaries = alignment_resolver.align_sentences(
                         audio_path,
-                        group.segment.alignment_text,
+                        alignment_texts,
                         group_start,
                         group_end,
-                    )
-                    raw_boundaries = build_sentence_boundaries(
-                        alignment_texts,
-                        characters,
+                        audio=audio,
                     )
                     boundaries = raw_boundaries
                     leading_interval = raw_boundaries[0][0] - group_start
@@ -509,7 +555,7 @@ def build_coherent_group_subtitles(
                     )
                     print(
                         f">> WhisperX aligned coherent group {index} "
-                        f"with {len(characters)} characters"
+                        f"with {len(boundaries)} cues"
                     )
                 except Exception as exc:
                     print(
@@ -764,6 +810,7 @@ def execute_synthesis_action_plan(
                 temp_segment_path,
                 whisperx_aligner,
                 round_timestamps=False,
+                audio=(waveform[0].numpy(), sample_rate) if whisperx_aligner else None,
             )
         )
         timestamps = tuple(
@@ -897,9 +944,14 @@ def adjust_subtitle_offsets(
     timestamps: Sequence[dict[str, object]],
     subtitle_offset: str,
     active_start_seconds: float | None,
+    *,
+    task_language: str | None = None,
 ) -> list[dict[str, object]]:
     """Apply the configured subtitle advance while preserving the first start."""
     adjusted_timestamps = [dict(timestamp) for timestamp in timestamps]
+    # 中文任务的首段静音与后续句界无关，统一提前会切掉句尾。
+    if subtitle_offset == "auto" and task_language == "zh":
+        return adjusted_timestamps
     offset_seconds = (
         active_start_seconds or 0.0
         if subtitle_offset == "auto"
@@ -1096,7 +1148,14 @@ def concatenate_audio_actions(
                 timestamps=all_timestamps,
                 subtitle_offset=subtitle_offset,
                 active_start_seconds=first_active_start,
+                task_language=getattr(tokenizer, "lang", None),
             )
+            previous = 0.0
+            for item in all_timestamps:
+                start, end = float(item["start"]), float(item["end"])
+                if not previous <= start < end <= post_padding_duration + 0.001:
+                    raise ValueError("Subtitle offset creates an invalid time interval.")
+                previous = end
 
         first_subtitle_start = (
             all_timestamps[0]["start"] if all_timestamps else None
@@ -1198,7 +1257,15 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
         help="FunASR timestamp model revision",
     )
     parser.add_argument("--connect_debug_dir", type=str, default=None, help="Connect candidate debug directory (default: output_stem_connect_debug)")
-    parser.add_argument("--subtitle_offset", type=str, default="auto", help="Offset for subtitle times in milliseconds (float or \"auto\" to dynamically use active_start). Helps compensate for CTC alignment delays.")
+    parser.add_argument(
+        "--subtitle_offset",
+        type=str,
+        default="auto",
+        help=(
+            "Subtitle advance in milliseconds. Auto keeps Chinese and mixed task "
+            "timestamps unchanged and compensates English tasks using active_start."
+        ),
+    )
     parser.add_argument(
         "--whisperx_runtime_dir",
         type=str,
@@ -1210,8 +1277,11 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
     parser.add_argument(
         "--whisperx_language",
         type=str,
-        default=os.environ.get("WHISPERX_LANGUAGE", config.whisperx.language),
-        help="WhisperX forced-alignment language for coherent multi-sentence groups",
+        default=os.environ.get(
+            "WHISPERX_LANGUAGE",
+            "auto" if config.whisperx.language == "zh" else config.whisperx.language,
+        ),
+        help="WhisperX language (auto follows the synthesis task, including edits)",
     )
     parser.add_argument(
         "--whisperx_device",
@@ -1222,10 +1292,13 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
     parser.add_argument(
         "--whisperx_model",
         type=str,
-        default=os.environ.get("WHISPERX_MODEL", str(config.whisperx.model_dir)),
+        default=os.environ.get(
+            "WHISPERX_MODEL",
+            None if config.whisperx.language == "zh" else str(config.whisperx.model_dir),
+        ),
         help=(
             "Local WhisperX Wav2Vec2 alignment model directory. "
-            f"Default: {config.whisperx.model_dir}"
+            f"Default: {config.whisperx.model_dir} (English uses sibling en)"
         ),
     )
     parser.add_argument(
@@ -1258,7 +1331,7 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
     # Subtitle arguments
     parser.add_argument("--srt", type=str, default=None, help="Output path for SRT subtitle file (Optional)")
     parser.add_argument("--json_subtitle", type=str, default=None, help="Output path for JSON subtitle file (Optional)")
-    parser.add_argument("--max_tokens", type=int, default=120, help="Maximum model token limit; internal grouping never exceeds 120 tokens")
+    parser.add_argument("--max_tokens", type=int, default=80, help="Maximum model token limit; internal grouping never exceeds 120 tokens")
     parser.add_argument("--max_char_len", type=int, default=80, help="Maximum display length used to split text before synthesis")
     parser.add_argument("--markup_version", type=str, default=None, help="Markup format version")
 
@@ -1269,15 +1342,77 @@ def build_argument_parser(config: RuntimeConfig) -> argparse.ArgumentParser:
     return parser
 
 
+def validate_synthesis_options(args: argparse.Namespace) -> None:
+    """Reject invalid advances and collisions before loading model weights."""
+    if args.subtitle_offset != "auto" and not math.isfinite(float(args.subtitle_offset)):
+        raise ValueError("--subtitle_offset must be auto or finite milliseconds.")
+    outputs = [Path(p) for p in (args.output, args.srt, args.json_subtitle) if p]
+    inputs = {Path(p).resolve() for p in (args.voice, args.emo) if p}
+    if len({p.resolve() for p in outputs}) != len(outputs):
+        raise ValueError("Audio and subtitle output paths must be different.")
+    for path in outputs:
+        if path.resolve() in inputs or path.is_symlink() or path.is_dir():
+            raise ValueError(f"Invalid synthesis output path: {path}")
+
+
+def build_whisperx_aligner(
+    args: argparse.Namespace, tokenizer: object, config: RuntimeConfig
+) -> WhisperXAligner | None:
+    """Use one offline language/model pair for full synthesis and local edits."""
+    if not (args.srt or args.json_subtitle):
+        return None
+    language = args.whisperx_language
+    if language == "auto":
+        language = getattr(tokenizer, "lang", config.whisperx.language)
+    model = config.whisperx.model_dir
+    if language == "en" and config.whisperx.language == "zh":
+        model = model.parent / "en"
+    return WhisperXAligner(
+        runtime_dir=args.whisperx_runtime_dir,
+        language=language,
+        device=args.whisperx_device,
+        model_name=args.whisperx_model if args.whisperx_model is not None else str(model),
+        normalize=getattr(tokenizer, "normalize_segment", str.lower),
+        english_model=(
+            model.parent / "en"
+            if language == "zh" and args.whisperx_language == "auto"
+            and args.whisperx_model is None
+            else None
+        ),
+    )
+
+
 def run_synthesis_mode(
     args: argparse.Namespace,
     tts: object,
     runtime_config: RuntimeConfig,
 ) -> None:
-    """Run normal synthesis and publish optional subtitle outputs."""
+    """Publish a complete set only after validating the final subtitle timeline."""
+    import tempfile
+
+    validate_synthesis_options(args)
+    with tempfile.TemporaryDirectory(prefix="indextts-full-") as directory:
+        paths = (args.output, args.srt, args.json_subtitle)
+        staged = {
+            path: str(Path(directory) / f"{index}{Path(path).suffix}")
+            for index, path in enumerate(paths)
+            if path
+        }
+        _render_synthesis(args, tts, staged, runtime_config)
+        _publish_outputs(staged, replace_existing=True)
+    print(f"\n>> Success! Audio saved to: {args.output}")
+    if args.srt:
+        print(f">> SRT subtitle saved to: {args.srt}")
+    if args.json_subtitle:
+        print(f">> JSON subtitle saved to: {args.json_subtitle}")
+
+
+def _render_synthesis(
+    args: argparse.Namespace, tts: object, staged: dict[str, str], config: RuntimeConfig
+) -> None:
+    """Generate temporary audio and subtitles, preserving final debug paths."""
     import json
 
-    del runtime_config
     print(">> Starting synthesis...")
     print(f"   Text: {args.text}")
     print(f"   Speaker Voice: {args.voice}")
@@ -1287,18 +1422,15 @@ def run_synthesis_mode(
         print("   Emotion Mode: Auto (Guided by text)")
 
     need_timestamps = bool(args.srt or args.json_subtitle)
-    whisperx_aligner = (
-        WhisperXAligner(
-            runtime_dir=args.whisperx_runtime_dir,
-            language=args.whisperx_language,
-            device=args.whisperx_device,
-            model_name=args.whisperx_model,
-        )
-        if need_timestamps
-        else None
+    whisperx_aligner = build_whisperx_aligner(
+        args, getattr(tts, "tokenizer", None), config
     )
     actions = parse_text_actions(args.text, markup_version=args.markup_version)
     print(f">> Parsed actions: {actions}")
+    # Decoding an intermediate MP3 can add encoder padding to the speech timeline.
+    audio_path = staged[args.output]
+    encode_mp3 = Path(audio_path).suffix.lower() == ".mp3"
+    render_path = audio_path + ".wav" if encode_mp3 else audio_path
     timestamps = concatenate_audio_actions(
         actions=actions,
         tts=tts,
@@ -1308,12 +1440,14 @@ def run_synthesis_mode(
         emo_text=args.emo_text,
         max_tokens=args.max_tokens,
         speed=args.speed,
-        output_path=args.output,
+        output_path=render_path,
+        connect_debug_output_path=args.output,
         need_timestamps=need_timestamps,
         max_char_len=args.max_char_len,
         markup_version=args.markup_version,
         leading_silence=args.leading_silence,
         trailing_silence=args.trailing_silence,
+        subtitle_offset=args.subtitle_offset,
         connect_candidates=args.connect_candidates,
         connect_max_gap_ms=args.connect_max_gap_ms,
         connect_aligner_model=args.connect_aligner_model,
@@ -1333,10 +1467,17 @@ def run_synthesis_mode(
             args.emo,
         ],
     )
-    print(f"\n>> Success! Audio saved to: {args.output}")
+    if encode_mp3:
+        import torchaudio
 
-    if not need_timestamps or not timestamps:
+        from indextts.utils.common import reserve_headroom
+
+        samples, rate = torchaudio.load(render_path)
+        torchaudio.save(audio_path, reserve_headroom(samples), rate)
+    if not need_timestamps:
         return
+    if not timestamps:
+        raise ValueError("No subtitles generated for the requested audio.")
     print("\n>> Generated Subtitles:")
     for timestamp in timestamps:
         print(
@@ -1345,17 +1486,14 @@ def run_synthesis_mode(
         )
     if args.srt:
         srt_content = generate_srt(timestamps)
-        if os.path.dirname(args.srt) != "":
-            os.makedirs(os.path.dirname(args.srt), exist_ok=True)
-        with open(args.srt, "w", encoding="utf-8") as output_file:
+        with open(staged[args.srt], "w", encoding="utf-8") as output_file:
             output_file.write(srt_content)
-        print(f">> SRT subtitle saved to: {args.srt}")
     if not args.json_subtitle:
         return
     try:
         import torchaudio
 
-        info = torchaudio.info(args.output)
+        info = torchaudio.info(staged[args.output])
         sample_rate = info.sample_rate
         total_seconds = round(info.num_frames / info.sample_rate, 2)
     except Exception:
@@ -1367,11 +1505,8 @@ def run_synthesis_mode(
         "total_seconds": total_seconds,
         "sentences": timestamps,
     }
-    if os.path.dirname(args.json_subtitle) != "":
-        os.makedirs(os.path.dirname(args.json_subtitle), exist_ok=True)
-    with open(args.json_subtitle, "w", encoding="utf-8") as output_file:
+    with open(staged[args.json_subtitle], "w", encoding="utf-8") as output_file:
         json.dump(json_data, output_file, ensure_ascii=False, indent=2)
-    print(f">> JSON subtitle saved to: {args.json_subtitle}")
 
 
 def run_regeneration_mode(
@@ -1380,7 +1515,6 @@ def run_regeneration_mode(
     runtime_config: RuntimeConfig,
 ) -> None:
     """Run segment regeneration with current synthesis and alignment options."""
-    del runtime_config
     replacement_requests = parse_replacements(args.regenerate_segments)
     requested_debug_segments_dir = resolve_debug_segments_dir(
         args.output,
@@ -1407,6 +1541,8 @@ def run_regeneration_mode(
         print("   Emotion Mode: Auto (Guided by text)")
 
     replacement_counter = {"value": 0}
+    tokenizer = getattr(tts, "tokenizer", None)
+    cue_separator = " " if getattr(tokenizer, "lang", None) == "en" else ""
 
     def generate_replacement_segment(
         request: ReplacementRequest,
@@ -1415,7 +1551,7 @@ def run_regeneration_mode(
         """Synthesize one replacement segment with current CLI options."""
         replacement_counter["value"] += 1
         text_to_synthesize = (
-            "".join(request.text)
+            cue_separator.join(request.text)
             if isinstance(request.text, list)
             else request.text
         )
@@ -1461,6 +1597,14 @@ def run_regeneration_mode(
             ),
         )
 
+    def clean_alignment_text(text: str) -> str:
+        """Exclude pauses and markup from multi-sentence WhisperX inputs."""
+        return "".join(
+            replacement_alignment_text(value, args.markup_version)
+            for action, value in parse_text_actions(text, args.markup_version)
+            if action == "text"
+        )
+
     def clean_replacement_subtitle(text: str) -> str:
         """Remove synthesis markup from replacement subtitle text."""
         actions = parse_text_actions(text, markup_version=args.markup_version)
@@ -1473,17 +1617,7 @@ def run_regeneration_mode(
             if action_type == "text"
         )
 
-    need_timestamps = bool(args.srt or args.json_subtitle)
-    whisperx_aligner = (
-        WhisperXAligner(
-            runtime_dir=args.whisperx_runtime_dir,
-            language=args.whisperx_language,
-            device=args.whisperx_device,
-            model_name=args.whisperx_model,
-        )
-        if need_timestamps
-        else None
-    )
+    whisperx_aligner = build_whisperx_aligner(args, tokenizer, runtime_config)
 
     def regeneration_alignment_resolver(
         segment_path: str,
@@ -1495,13 +1629,19 @@ def run_regeneration_mode(
         """Resolve replacement sentence boundaries through WhisperX."""
         if whisperx_aligner is None:
             raise RuntimeError("WhisperX aligner is unavailable.")
-        characters = whisperx_aligner.align(
+        audio = None
+        if whisperx_aligner.language == "zh":
+            import torchaudio
+
+            waveform, rate = torchaudio.load(segment_path)
+            audio = (waveform[0].numpy(), rate)
+        boundaries = whisperx_aligner.align_sentences(
             segment_path,
-            text,
+            sentence_texts,
             0.0,
             generated_samples / sample_rate,
+            audio=audio,
         )
-        boundaries = build_sentence_boundaries(sentence_texts, characters)
         return [
             SentenceTiming(
                 round(start * sample_rate),
@@ -1515,6 +1655,7 @@ def run_regeneration_mode(
         requests=replacement_requests,
         segment_generator=generate_replacement_segment,
         subtitle_cleaner=clean_replacement_subtitle,
+        alignment_cleaner=clean_alignment_text,
         alignment_resolver=(
             regeneration_alignment_resolver
             if whisperx_aligner is not None
@@ -1528,6 +1669,25 @@ def run_regeneration_mode(
         print(f">> JSON subtitle saved to: {result.output_json}")
     print(f">> Total duration: {result.total_seconds:.3f}s")
     print(f">> Subtitle count: {result.subtitle_count}")
+
+
+def _task_language(args: argparse.Namespace) -> str:
+    """Choose one model language from the complete script or original edit cues."""
+    if args.source_subtitle is not None:
+        cues = load_subtitles(args.source_subtitle)
+        text = " ".join(
+            " ".join(cue.text) if isinstance(cue.text, list) else cue.text
+            for cue in cues
+        )
+    else:
+        # Check both sides of pronunciation/replacement markup, excluding control names.
+        text = " ".join(
+            clean(value, args.markup_version)
+            for action, value in parse_text_actions(args.text, args.markup_version)
+            if action == "text"
+            for clean in (clean_text_for_subtitles, clean_text_for_synthesis)
+        )
+    return script_language(text) or "zh"
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1547,6 +1707,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         if mode == "regeneration":
             parse_replacements(args.regenerate_segments)
+        else:
+            validate_synthesis_options(args)
         requested_debug_segments_dir = resolve_debug_segments_dir(
             args.output, args.debug_segments_dir
         )
@@ -1585,19 +1747,22 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raise ValueError(f"Speaker voice does not exist: {args.voice}")
             if args.emo is not None and not os.path.isfile(args.emo):
                 raise ValueError(f"Emotion voice does not exist: {args.emo}")
+        language = _task_language(args)
     except ValueError as exc:
         parser.error(str(exc))
 
-    print(f">> Initializing IndexTTS2 (FP16={args.fp16}, Compile={args.compile})...")
+    print(f">> Initializing IndexTTS2 (FP16={args.fp16}, Compile={args.compile}, lang={language})...")
     
     try:
-        from indextts.infer_v2 import IndexTTS2
+        from indextts.infer_v2_5 import IndexTTS2
 
         tts = IndexTTS2(
             cfg_path=args.cfg,
             model_dir=args.model_dir,
             use_fp16=args.fp16,
-            use_torch_compile=args.compile
+            use_torch_compile=args.compile,
+            use_qwen_emo=args.emo_text,
+            lang=language,
         )
 
         if mode == "regeneration":

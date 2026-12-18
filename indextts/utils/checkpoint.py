@@ -15,7 +15,7 @@
 import datetime
 import logging
 import os
-import re
+from pathlib import Path
 from collections import OrderedDict
 
 import torch
@@ -23,10 +23,11 @@ import yaml
 
 
 def load_checkpoint(model: torch.nn.Module, model_pth: str) -> dict:
+    """Require all model weights and read the matching YAML sidecar if present."""
     checkpoint = torch.load(model_pth, map_location='cpu')
     checkpoint = checkpoint['model'] if 'model' in checkpoint else checkpoint
     model.load_state_dict(checkpoint, strict=True)
-    info_path = re.sub('.pth$', '.yaml', model_pth)
+    info_path = Path(model_pth).with_suffix('.yaml')
     configs = {}
     if os.path.exists(info_path):
         with open(info_path, 'r') as fin:

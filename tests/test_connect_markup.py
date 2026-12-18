@@ -18,6 +18,47 @@ PAUSE_CONNECT = "\x01[connect:课程\x01[pause:0.2\x01]门户\x01]。"
 class ConnectMarkupTests(unittest.TestCase):
     """Verify connect ranges survive normalization and splitting."""
 
+    def test_preserves_model_pronunciation_independently_of_offsets(self) -> None:
+        """Keep annotation syntax out of alignment and display strings."""
+        (segment,) = split_forced_segments(
+            "[行|xing2][replace:傩|挪][connect:门户]", 40
+        )
+        self.assertEqual("<行|XING2>挪门户", segment.model_text)
+        self.assertEqual("行傩门户", segment.subtitle_text)
+        self.assertEqual("行挪门户", segment.alignment_text)
+        self.assertIsNone(segment.alignment_source_offsets[0])
+        (span,) = segment.connect_spans
+        self.assertEqual(
+            "门户", segment.synthesis_text[span.start_char : span.end_char]
+        )
+
+    def test_numeric_and_english_replacements_survive_group_merging(self) -> None:
+        """Separate adjacent ASCII words at replacement boundaries only."""
+        from cli_v2 import _merge_forced_segments
+
+        for source, expected in (
+            ("共[replace:甲|12][replace:乙|34]人。", "共12 34人。"),
+            ("共12[replace:乙|34]人。", "共12 34人。"),
+            ("共[replace:甲|12]34人。", "共12 34人。"),
+            ("共56[replace:甲。乙|12。34]78人。", "共56 12。34 78人。"),
+            ("AI[replace:甲|tech]2026年。", "AI tech 2026年。"),
+            ("AI [replace:甲|tech] 2026年。", "AI tech 2026年。"),
+            ("[replace:甲|deep][replace:乙|learning]。", "deep learning。"),
+            ("AI2026年[replace:甲|行]走。", "AI2026年行走。"),
+        ):
+            for version in (None, "26071300"):
+                text = source
+                if version:
+                    for delimiter in "[|]":
+                        text = text.replace(delimiter, "\x01" + delimiter)
+                for width in (1, 40):
+                    with self.subTest(source=source, version=version, width=width):
+                        units = split_forced_segments(text, width, version)
+                        merged = _merge_forced_segments(units)
+                        self.assertEqual(expected, merged.model_text)
+                        if len(units) == 1:
+                            self.assertEqual(expected, units[0].model_text)
+
     def test_maps_new_connect_tag_to_synthesis_offsets(self) -> None:
         """Map the marked text to exact synthesis character offsets."""
         segments = split_forced_segments(
@@ -74,7 +115,9 @@ class ConnectMarkupTests(unittest.TestCase):
             segments[0].connect_spans,
         )
         self.assertTrue(
-            any("splitting into 1 Chinese sub-span(s)" in entry for entry in logs.output)
+            any(
+                "splitting into 1 Chinese sub-span(s)" in entry for entry in logs.output
+            )
         )
 
     def test_keeps_connect_token_atomic_at_length_boundary(self) -> None:
@@ -106,7 +149,7 @@ class ConnectMarkupTests(unittest.TestCase):
         for span in segments[0].connect_spans:
             self.assertEqual(
                 span.text,
-                segments[0].synthesis_text[span.start_char:span.end_char],
+                segments[0].synthesis_text[span.start_char : span.end_char],
             )
 
     def test_rejects_unclosed_connect_markup(self) -> None:
@@ -140,7 +183,9 @@ class ConnectMarkupTests(unittest.TestCase):
                 segment.synthesis_text[span.start_char : span.end_char],
             )
         self.assertTrue(
-            any("splitting into 3 Chinese sub-span(s)" in entry for entry in logs.output)
+            any(
+                "splitting into 3 Chinese sub-span(s)" in entry for entry in logs.output
+            )
         )
         timestamps = [
             CharacterTimestamp(char, idx * 100, idx * 100 + 80)
@@ -193,7 +238,10 @@ class ConnectMarkupTests(unittest.TestCase):
         self.assertEqual("鲁塘2008年后", segment.synthesis_text)
         self.assertEqual(
             ["鲁塘", "年后"],
-            [segment.synthesis_text[s.start_char : s.end_char] for s in segment.connect_spans],
+            [
+                segment.synthesis_text[s.start_char : s.end_char]
+                for s in segment.connect_spans
+            ],
         )
 
     def test_connect_single_chinese_with_non_cjk_degrades(self) -> None:
@@ -255,7 +303,10 @@ class ConnectMarkupTests(unittest.TestCase):
         merged = _merge_forced_segments(units)
         self.assertEqual(
             ["还和", "双龙戏珠", "的传说有关"],
-            [merged.synthesis_text[s.start_char : s.end_char] for s in merged.connect_spans],
+            [
+                merged.synthesis_text[s.start_char : s.end_char]
+                for s in merged.connect_spans
+            ],
         )
         timestamps = [
             CharacterTimestamp(char, idx * 100, idx * 100 + 80)
