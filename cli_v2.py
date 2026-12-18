@@ -33,6 +33,7 @@ from connect_candidate_selector import (
 )
 from connect_markup import (
     ForcedSegment,
+    group_model_text,
     replacement_alignment_text,
     split_forced_segments,
     split_segment_at_boundary,
@@ -301,7 +302,7 @@ def _merge_forced_segments(units: list[ForcedSegment]) -> ForcedSegment:
         synthesis_offset += len(unit.synthesis_text)
     return ForcedSegment(
         synthesis_text="".join(synthesis_parts),
-        model_text="".join(unit.model_text for unit in units).strip(),
+        model_text=group_model_text(units),
         subtitle_text="".join(subtitle_parts),
         connect_spans=tuple(connect_spans),
         alignment_text="".join(alignment_parts),

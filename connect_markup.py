@@ -68,6 +68,34 @@ class _MarkupToken:
         """Return whether this token can anchor a spoken subtitle."""
         return any(char.isalnum() for char in self.synthesis_text)
 
+    @property
+    def is_chinese_phrase(self) -> bool:
+        """Identify whole Chinese connect tags, excluding mixed sub-spans."""
+        return _CJK_CONNECT_SPAN_PATTERN.fullmatch(self.connect_text or "") is not None
+
+
+def group_model_text(units: list[ForcedSegment]) -> str:
+    """Hint phrase edges only in the group sent to the speech encoder."""
+    if not any(unit.connect_spans for unit in units):
+        return "".join(unit.model_text for unit in units).strip()
+
+    # Source offsets cannot index model text after pronunciation annotations.
+    parts: list[str] = []
+    previous_chinese = previous_phrase = False
+    for unit in units:
+        if not unit._tokens:
+            parts.append(unit.model_text)
+            previous_chinese = previous_phrase = False
+            continue
+        for token in unit._tokens:
+            phrase = token.is_chinese_phrase
+            chinese = phrase or bool(_CJK_PATTERN.fullmatch(token.raw_text))
+            if previous_chinese and chinese and (previous_phrase or phrase):
+                parts.append(" ")
+            parts.append(token.model_text)
+            previous_chinese, previous_phrase = chinese, phrase
+    return "".join(parts).strip()
+
 
 def _uses_new_markup(text: str, markup_version: str | None) -> bool:
     """Return whether text uses the control-character markup format."""
@@ -293,11 +321,7 @@ def _build_segment(tokens: list[_MarkupToken]) -> ForcedSegment | None:
         if token.connect_text is not None:
             token_start = synthesis_cursor - leading_chars
             sub_matches = list(_CJK_CONNECT_SPAN_PATTERN.finditer(token.synthesis_text))
-            is_pure_cjk = (
-                len(token.connect_text) >= 2
-                and _CJK_PATTERN.fullmatch(token.connect_text) is not None
-            )
-            if not is_pure_cjk:
+            if not token.is_chinese_phrase:
                 if sub_matches:
                     logger.warning(
                         "connect payload contains non-Chinese characters; "

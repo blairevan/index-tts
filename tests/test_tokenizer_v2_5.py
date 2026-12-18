@@ -37,6 +37,69 @@ class PrefixEncoder:
 class TokenBudgetTests(unittest.TestCase):
     """Verify the model consumes exactly the validated ID sequence."""
 
+    def test_connect_boundaries_only_affect_group_encoding(self) -> None:
+        """Keep both hints out of subtitles, alignment and source offsets."""
+        for version, source in (
+            (None, "鲁塘[connect:扦担舞]具体流传在什么地方呢？"),
+            ("26071300", "鲁塘\x01[connect:扦担舞\x01]具体流传在什么地方呢？"),
+        ):
+            for width in (3, 40):
+                with self.subTest(version=version, width=width):
+                    (plan,) = build_synthesis_action_plans(
+                        [("text", source)], PrefixEncoder(), width, version, 80
+                    )
+                    (group,) = plan.groups
+                    segment = group.segment
+                    plain = "鲁塘扦担舞具体流传在什么地方呢？"
+                    hinted = "鲁塘 扦担舞 具体流传在什么地方呢？"
+                    self.assertEqual(hinted, segment.model_text)
+                    self.assertEqual((8, 9, *map(ord, hinted)), segment.token_ids)
+                    self.assertEqual(plain, plan.synthesis_text)
+                    self.assertEqual(plain, segment.subtitle_text)
+                    self.assertEqual(plain, segment.synthesis_text)
+                    self.assertEqual(plain[:-1], segment.alignment_text)
+                    self.assertEqual(
+                        plain, "".join(u.model_text for u in group.subtitle_units)
+                    )
+                    (span,) = segment.connect_spans
+                    self.assertEqual((2, 5), (span.start_char, span.end_char))
+                    self.assertEqual((2, 3, 4), segment.alignment_source_offsets[2:5])
+
+    def test_connect_hints_respect_neighboring_tokens(self) -> None:
+        """Limit hints to touching Chinese words and avoid double spacing."""
+        for source, expected in (
+            ("鲁塘扦担舞具体", "鲁塘扦担舞具体"),
+            ("[connect:扦担舞]具体", "扦担舞 具体"),
+            ("鲁塘[connect:扦担舞]", "鲁塘 扦担舞"),
+            ("[connect:鲁塘][connect:扦担舞]", "鲁塘 扦担舞"),
+            ("鲁塘，[connect:扦担舞]。", "鲁塘，扦担舞。"),
+            ("鲁塘 [connect:扦担舞] 具体", "鲁塘 扦担舞 具体"),
+            ("AI[connect:课堂]2026", "AI课堂2026"),
+            ("读[connect:English]词", "读English词"),
+            ("读[connect:课堂2首页]词", "读课堂2首页词"),
+            ("读[connect:课]词", "读课词"),
+            ("[replace:傩|挪][connect:课堂]上", "挪课堂 上"),
+            ("[行|xing2]到[connect:课堂]上", "<行|XING2>到 课堂 上"),
+            ("[行|xing2][connect:课堂][行|xing2]", "<行|XING2>课堂<行|XING2>"),
+        ):
+            with self.subTest(source=source):
+                units = split_forced_segments(source, 40)
+                (group,) = build_coherent_synthesis_groups(
+                    units, tokenizer=PrefixEncoder()
+                )
+                self.assertEqual(expected, group.segment.model_text)
+
+    def test_connect_hint_budget_is_recomputed_after_splitting(self) -> None:
+        """Count both hints and drop outside hints at real synthesis edges."""
+        units = split_forced_segments("甲[connect:扦担舞]乙", 40)
+        for limit, expected in ((9, ["甲 扦担舞 乙"]), (6, ["甲", "扦担舞", "乙"])):
+            with self.subTest(limit=limit):
+                groups = build_coherent_synthesis_groups(
+                    units, tokenizer=PrefixEncoder(), max_tokens=limit
+                )
+                self.assertEqual(expected, [g.segment.model_text for g in groups])
+                self.assertTrue(all(len(g.segment.token_ids) <= limit for g in groups))
+
     def test_budget_includes_language_prefix(self) -> None:
         """Count prefix IDs and reject overflow or invalid elements."""
         ids = [8, 9] + [17] * 118
